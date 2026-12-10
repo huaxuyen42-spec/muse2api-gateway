@@ -1,0 +1,5 @@
+component=muse-gateway
+source_commit=fe4608c95675545e95900fe2245e7100baa7f5c1
+release_docs_commit=3c1f88e76f4ebcd014dd760dfc08f3fb40bfb353
+exported_at=2026-12-10T04:26:35Z
+export_tool=scripts/release/export.py

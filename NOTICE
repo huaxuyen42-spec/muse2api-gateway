@@ -1,0 +1,34 @@
+NOTICE — Muse Gateway
+
+1. Original Upstream Project and License
+----------------------------------------
+This distribution is derived from muse2api (upstream: czg86389-hub/muse2api),
+licensed under the MIT License:
+
+  Copyright (c) 2026 MUSE2API Authors
+
+The original MIT LICENSE file is preserved verbatim in LICENSE at the root
+of this repository.
+
+2. Companion Component
+----------------------
+This repository is the local Muse Gateway paired with FlowKit Muse (derived
+from crisng95/flowkit, MIT License, Copyright (c) 2026 tuannguyenhoangit-droid).
+FlowKit Muse is distributed in its own separate repository.
+
+3. Summary of Key Modifications in This Distribution
+----------------------------------------------------
+- FlowKit video contract hardening: pinned single-account task execution
+  with Idempotency-Key replay/conflict handling, explicit account/quota
+  reporting, and no silent account rotation when FlowKit pins an account.
+- Durable pinned single-send image task endpoints (`/v1/images/tasks`,
+  `/v1/images/tasks/{id}`, `/v1/images/tasks/by-key`) with verifiable media
+  metadata and safe receipt recovery.
+- Sanitized source export pipeline recording exact commit provenance in
+  `RELEASE_SOURCE`.
+
+4. Third-Party Services Disclaimer
+----------------------------------
+Muse and related browser services are third-party platforms not affiliated
+with this project. Operators are solely responsible for supplying their own
+accounts and complying with applicable third-party terms of service.
