@@ -1062,7 +1062,8 @@ class MuseEngine:
         "  if(el.closest('form, [class*=chat-user-bubble], [class*=\"group/msg\"]')) return;"
         "  var v = el.querySelector('video') || (el.tagName === 'VIDEO' ? el : null);"
         "  var img = el.querySelector('img') || (el.tagName === 'IMG' ? el : null);"
-        "  var isVid = (tid || '').includes('video') || !!v;"
+        "  var vw = el.querySelector('[data-hatch-video-wrapper=\"true\"]') || (el.getAttribute('data-hatch-video-wrapper') === 'true' ? el : null);"
+        "  var isVid = (tid || '').includes('video') || !!v || !!vw;"
         "  var primary = isVid ? (v || img) : (img || v);"
         "  var src = primary ? (primary.currentSrc || primary.src || '') : '';"
         "  if(src && !seen.has(src)){"
@@ -1071,6 +1072,7 @@ class MuseEngine:
         "      tid: tid || el.getAttribute('data-testid') || (isVid ? 'video' : 'image'),"
         "      hasVideo: !!v,"
         "      hasImg: !!img,"
+        "      videoWrapper: !!vw,"
         "      src: src,"
         "      vSrc: v ? (v.currentSrc || v.src || '') : '',"
         "      iSrc: img ? (img.currentSrc || img.src || '') : '',"
@@ -1300,20 +1302,25 @@ class MuseEngine:
             for a in atts:
                 tid = (a.get("tid") or "").lower()
                 has_video = bool(a.get("hasVideo"))
+                has_video_wrapper = bool(a.get("videoWrapper"))
                 src = a.get("src") or ""
                 v_src = a.get("vSrc") or ""
                 if expect == "video":
                     # tid 含 "video" 不足以命中：muse 会先把 data-testid 标成
                     # ...-presentation-video，此时 <video> 可能尚未挂上，_ATT_JS 的
                     # primary = v || img 会退回封面 img，src/w/h 全是静帧。
-                    # 只认真正的视频源（vSrc / hasVideo / 视频扩展名）。
+                    # 认真正的视频源（vSrc / hasVideo / 视频扩展名），或新版可点开播放器的
+                    # data-hatch-video-wrapper（由上层点开 dialog 校验真实 <video>）。
                     is_match = (
                         has_video
                         or bool(v_src)
                         or src.endswith((".mp4", ".webm", ".mov"))
+                        or (has_video_wrapper and bool(src))
                     )
                 else:
-                    is_match = ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov")))
+                    is_match = ("image" in tid) or (
+                        not has_video and not has_video_wrapper and not src.endswith((".mp4", ".webm", ".mov"))
+                    )
                 if is_match:
                     matching_atts.append(a)
 
@@ -1323,10 +1330,10 @@ class MuseEngine:
                 v_src = att.get("vSrc") or ""
                 w = att.get("w", 0) or 0
                 h = att.get("h", 0) or 0
-                # 视频任务禁止用封面 src 冒充成品；无 vSrc 时仅接受显式视频后缀的 src
+                # 视频任务禁止用封面 src 冒充成品；无 vSrc 时仅接受显式视频后缀或新版视频播放器卡片
                 if expect == "video":
                     check_src = v_src if v_src else (
-                        src if src.endswith((".mp4", ".webm", ".mov")) else ""
+                        src if (src.endswith((".mp4", ".webm", ".mov")) or att.get("videoWrapper")) else ""
                     )
                 else:
                     check_src = src
@@ -1753,11 +1760,69 @@ class MuseEngine:
       });
       return JSON.stringify(best);
     })(%s, %s)"""
+    _VIEWER_VIDEO_JS = r"""(function(){
+      var best=null;
+      document.querySelectorAll('[role=dialog] video,[aria-modal=true] video').forEach(function(v){
+        var s=v.currentSrc||v.src||'';
+        if(!s) return;
+        var w=v.videoWidth||0, h=v.videoHeight||0, area=w*h;
+        if(!best||area>best.area||(area===best.area&&(v.readyState||0)>(best.ready||0))){
+          best={src:s,w:w,h:h,area:area,ready:v.readyState||0};
+        }
+      });
+      return JSON.stringify(best);
+    })()"""
     _CLOSE_VIEWER_JS = (
         "(function(){var t=document.activeElement||document.body;"
         "['keydown','keyup'].forEach(function(k){t.dispatchEvent(new KeyboardEvent(k,"
-        "{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,cancelable:true}));});return 1;})()"
+        "{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,cancelable:true}));});"
+        "var d=document.querySelector('[role=dialog],[aria-modal=true]');"
+        "if(d){var c=[...d.querySelectorAll('button,[role=button]')].find(function(b){"
+        "return /^(?:close|\\u5173\\u95ed|\\u95dc\\u9589)$/i.test((b.getAttribute('aria-label')||'').trim());});"
+        "if(c)c.click();}return 1;})()"
     )
+
+    _DIALOG_COUNT_JS = "document.querySelectorAll('[role=dialog],[aria-modal=true]').length"
+    _DIALOG_CLOSE_RECT_JS = r"""(function(){
+      var d=document.querySelector('[role=dialog],[aria-modal=true]');
+      if(!d) return '';
+      var c=[...d.querySelectorAll('button,[role=button]')].find(function(b){
+        return /^(?:close|\u5173\u95ed|\u95dc\u9589)$/i.test((b.getAttribute('aria-label')||'').trim());
+      });
+      if(!c) return '';
+      var r=c.getBoundingClientRect();
+      if(!(r.width>0&&r.height>0)) return '';
+      return JSON.stringify({x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)});
+    })()"""
+
+    def _full_video_src(self, att: dict, timeout: float = 25.0) -> dict | None:
+        """{src, w, h} of the dialog <video> behind a poster-only video card, or None."""
+        src = att.get("src") or ""
+        if not src or att.get("vSrc") or not att.get("videoWrapper"):
+            return None
+        try:
+            opened = self.page.js(self._OPEN_VIEWER_JS % json.dumps(src))
+        except Exception as exc:  # noqa: BLE001
+            opened = "error: %s" % type(exc).__name__
+        if opened != "clicked":
+            log.warning("视频卡片未能打开播放器查看器（%s）", opened)
+            return None
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            time.sleep(0.5)
+            try:
+                raw = self.page.js(self._VIEWER_VIDEO_JS)
+                cur = json.loads(raw) if raw else None
+            except Exception:  # noqa: BLE001
+                cur = None
+            if not cur or not cur.get("src"):
+                continue
+            # Require decoded video dimensions (w>0, h>0) so a transient poster blob
+            # (image/webp, videoWidth=0, readyState=0) is never mistaken for the video.
+            if (cur.get("w") or 0) > 0 and (cur.get("h") or 0) > 0:
+                return cur
+        log.warning("视频播放器里未加载出真实视频流")
+        return None
 
     def _full_image_src(self, att: dict, timeout: float = 20.0, *, require_viewer=False) -> dict | None:
         """{src, w, h} of the full-size picture behind a chat thumbnail, or None (keep the thumbnail)."""
@@ -1793,11 +1858,59 @@ class MuseEngine:
             log.warning("查看器里没有出现比 %sx%s 更大的图片，先返回缩略图", w, h)
         return best
 
-    def _close_viewer(self):
-        try:
-            self.page.js(self._CLOSE_VIEWER_JS)
-        except Exception:  # noqa: BLE001
-            pass
+    def _close_viewer(self, timeout: float = 3.0) -> bool:
+        """Close an open media dialog and wait until it actually unmounts."""
+        def open_count() -> int:
+            try:
+                return int(self.page.js(self._DIALOG_COUNT_JS) or 0)
+            except Exception:  # noqa: BLE001
+                return 0
+
+        if open_count() == 0:
+            return True
+        send = getattr(self.page, "send", None)
+        if callable(send):
+            # Trusted CDP mouse click on the dialog's Close button works even on unfocused tabs.
+            try:
+                rect_raw = self.page.js(self._DIALOG_CLOSE_RECT_JS)
+                if rect_raw:
+                    pt = json.loads(rect_raw)
+                    for event_type in ("mousePressed", "mouseReleased"):
+                        send("Input.dispatchMouseEvent", {
+                            "type": event_type, "x": pt["x"], "y": pt["y"],
+                            "button": "left", "clickCount": 1,
+                        })
+            except Exception:  # noqa: BLE001
+                pass
+            # Also send trusted CDP Escape for dialogs without a Close button.
+            if open_count() > 0:
+                try:
+                    for event_type in ("keyDown", "keyUp"):
+                        send("Input.dispatchKeyEvent", {
+                            "type": event_type, "key": "Escape", "code": "Escape",
+                            "windowsVirtualKeyCode": 27, "nativeVirtualKeyCode": 27,
+                        })
+                except Exception:  # noqa: BLE001
+                    pass
+        t0 = time.time()
+        deadline = t0 + max(0.2, timeout)
+        fallback_tried = False
+        while time.time() < deadline:
+            if open_count() == 0:
+                return True
+            if not fallback_tried and (not callable(send) or time.time() - t0 >= 0.6):
+                fallback_tried = True
+                try:
+                    self.page.js(self._CLOSE_VIEWER_JS)
+                except Exception:  # noqa: BLE001
+                    pass
+                if open_count() == 0:
+                    return True
+            time.sleep(0.15)
+        closed = open_count() == 0
+        if not closed:
+            log.warning("媒体查看器在 %.1fs 内未关闭", timeout)
+        return closed
 
     # ---------------- 下载兜底 ----------------
     def _download_fallback(self, src: str, timeout: int = 180) -> str | None:
@@ -2134,18 +2247,38 @@ class MuseEngine:
             data = mime = url = None
             selected_src = (att.get("vSrc") if expect == "video" else None) or att.get("src") or ""
             out_w, out_h = att.get("w"), att.get("h")
-            full = (self._full_image_src(att, timeout=min(20, max(0, deadline - time.monotonic())), require_viewer=True)
-                    if strict_image else self._full_image_src(att) if expect == 'image' else None)
-            if full:
-                try:
-                    data, mime, url = self.extract_bytes(full["src"], expect=expect)
-                    out_w, out_h = full["w"], full["h"]
-                    log.info("取到原图 %sx%s（聊天里的缩略图 %sx%s）", full["w"], full["h"], att.get("w"), att.get("h"))
-                except Exception:  # noqa: BLE001
-                    data = mime = url = None
-                    if not strict_image:
-                        log.warning("原图读取失败，改用缩略图")
-                self._close_viewer()
+            if expect == "video" and not att.get("vSrc") and att.get("videoWrapper"):
+                vid = self._full_video_src(att, timeout=min(30, max(5, deadline - time.monotonic())))
+                if vid:
+                    try:
+                        data, mime, url = self.extract_bytes(vid["src"], expect="video")
+                        if vid.get("w") and vid.get("h"):
+                            out_w, out_h = vid["w"], vid["h"]
+                    except Exception:  # noqa: BLE001
+                        data = mime = url = None
+                        self._debug_dump("extract-fail")
+                    finally:
+                        self._close_viewer()
+                else:
+                    self._close_viewer()
+                if not data:
+                    if time.monotonic() + 2 < deadline:
+                        time.sleep(2)
+                        continue
+                    raise MuseGenerationError("视频查看器未加载出可下载的视频")
+            else:
+                full = (self._full_image_src(att, timeout=min(20, max(0, deadline - time.monotonic())), require_viewer=True)
+                        if strict_image else self._full_image_src(att) if expect == 'image' else None)
+                if full:
+                    try:
+                        data, mime, url = self.extract_bytes(full["src"], expect=expect)
+                        out_w, out_h = full["w"], full["h"]
+                        log.info("取到原图 %sx%s（聊天里的缩略图 %sx%s）", full["w"], full["h"], att.get("w"), att.get("h"))
+                    except Exception:  # noqa: BLE001
+                        data = mime = url = None
+                        if not strict_image:
+                            log.warning("原图读取失败，改用缩略图")
+                    self._close_viewer()
             if strict_image and not data:
                 path = self._download_fallback(selected_src, timeout=min(45, max(1, deadline - time.monotonic())))
                 if not path:
