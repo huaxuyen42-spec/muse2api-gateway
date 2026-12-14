@@ -386,6 +386,7 @@ class MuseEngine:
                 "--disable-dev-shm-usage", "--disable-background-networking",
                 "--no-first-run", "--no-default-browser-check",
                 "--autoplay-policy=no-user-gesture-required",
+                "--mute-audio",
                 "--window-size=1440,2400",
                 f"--remote-debugging-port={self.cfg.cdp_port}",
                 "--remote-allow-origins=*",
