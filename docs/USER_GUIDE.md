@@ -53,6 +53,8 @@ curl.exe -s http://127.0.0.1:18610/healthz
    - **Dùng script hỗ trợ:** chạy `.\.venv\Scripts\python.exe tools\get_muse_cookie.py` và làm theo hướng dẫn trên màn hình.
 4. Trên trang `/admin`, dùng nút kiểm tra tài khoản (gọi `POST /admin/accounts/{id}/test`) để xác nhận phiên hợp lệ và đọc quota tuần.
 
+> **Ngôn ngữ giao diện `muse.ai`:** Không bắt buộc chuyển tài khoản Muse sang tiếng Anh. Muse Gateway hỗ trợ trực tiếp giao diện **tiếng Việt**, **tiếng Anh** và **tiếng Trung** cho đọc quota, đính kèm ảnh tham chiếu, gửi prompt và tải ảnh/video kết quả.
+
 ---
 
 ## 4. Xử lý lỗi thường gặp
