@@ -18,9 +18,24 @@ def capture(page, directory, cookies, account_id=None, wait_state=None):
     state = page.js("""(() => {
       const ta=document.querySelector('textarea');
       const h=document.querySelector('[data-hatch-shell-hydration-state]');
+      const attRx=/remove\\s*attachment|移除附件|删除附件|gỡ\\s*(?:file|tệp)\\s*đính\\s*kèm/iu;
+      const bubble='[class*=chat-user-bubble],[class*="group/msg"],[class*=hatch-chat-groupable-bubble]';
+      const ov=document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
+      const legacy=ov?(ov.closest('form')||ov.parentElement?.parentElement?.parentElement):null;
+      const roots=legacy?[legacy]:ta?(ta.closest('form')?[ta.closest('form')]:(()=>{
+        const out=[]; let el=ta.parentElement;
+        for(let i=0;i<4&&el&&el!==document.body;i++){out.push(el);el=el.parentElement;}
+        return out;
+      })()):[];
+      let attachments=0;
+      for(const r of roots){
+        const n=[...r.querySelectorAll('button[aria-label]')].filter(
+          b=>attRx.test((b.getAttribute('aria-label')||'').trim())&&!b.closest(bubble)).length;
+        if(n){attachments=n;break;}
+      }
       return {path:location.pathname,ready:document.readyState,textarea:!!ta,
         draft_length:ta?.value?.length ?? 0,
-        attachments:document.querySelectorAll('[aria-label*="Remove attachment" i]').length,
+        attachments,
         buttons:[...document.querySelectorAll('button')].filter(e=>e.getClientRects().length).map(e=>({label:e.getAttribute('aria-label')||e.innerText,disabled:e.disabled})).slice(-30),
         disabled:ta?.disabled ?? null,hydration:h?.getAttribute('data-hatch-shell-hydration-state') ?? null,
         text:document.body?.innerText||'',dialogs:[...document.querySelectorAll('[role=dialog],[aria-modal=true]')].map(e=>e.innerText)};

@@ -92,6 +92,61 @@ class QuotaLocalizationTests(unittest.TestCase):
     def test_percentage_upper_bound(self):
         self.fields("101% used", found=False)
         self.fields("100% used", found=True, weekly_used_pct=100)
+        self.fields("Đã dùng 101%", found=False)
+        self.fields("Đã dùng 100%", found=True, weekly_used_pct=100)
+
+    def test_vietnamese_real_dom_example(self):
+        text = (
+            "Cài đặt\nChung\nTài khoản Meta\nMật khẩu, bảo mật, thông tin cá nhân\n"
+            "Mức sử dụng\nGói miễn phí\nGiới hạn hàng tuần sẽ đặt lại vào 17 tháng 12\n"
+            "Đã dùng 0%\nToken bổ sung\nKhông bao giờ hết hạn\n"
+            "Đã dùng 0% (còn 1\u00a0tỷ token)\nNâng cấp\nNgôn ngữ\nGiao diện"
+        )
+        result = self.fields(
+            text, found=True, plan="Gói miễn phí",
+            weekly_reset="17 tháng 12", weekly_used_pct=0,
+            extra_used_pct=0, extra_expires="never",
+            extra_left="1B tokens left",
+        )
+        self.assertIs(type(result["weekly_used_pct"]), int)
+        self.assertNotIn("Tài khoản Meta", result["raw"])
+        self.assertNotIn("Giao diện", result["raw"])
+
+    def test_vietnamese_units_decimal_comma_and_unicode_spaces(self):
+        cases = [
+            ("Đã dùng 12,5%\nToken bổ sung\nĐã dùng 0% (còn 1,5\u00a0tỷ token)", 12.5, "1.5B tokens left"),
+            ("Đã dùng 7%\nToken bổ sung\nĐã dùng 30% (còn 697\u202ftriệu token)", 7, "697M tokens left"),
+            ("Đã dùng 5%\nToken bổ sung\nĐã dùng 10% (còn 12,5 triệu token)", 5, "12.5M tokens left"),
+            ("Đã dùng 2%\nToken bổ sung\nĐã dùng 0% (còn 500\u2009nghìn token)", 2, "500K tokens left"),
+            ("Đã dùng 2%\nToken bổ sung\nĐã dùng 0% (còn 250 ngàn token)", 2, "250K tokens left"),
+            ("Đã dùng 100%\nToken bổ sung\nĐã dùng 100% (còn 0 token)", 100, "0 tokens left"),
+            ("Đã dùng 50%\nToken bổ sung\nĐã dùng 25% (còn 1.500 token)", 50, "1500 tokens left"),
+            ("Đã dùng 12,75%\nToken bổ sung\nĐã dùng 0% (còn 1\u00a0tỉ token)", 12.75, "1B tokens left"),
+        ]
+        for text, expected_pct, expected_left in cases:
+            with self.subTest(text=text):
+                self.fields(
+                    f"Mức sử dụng\nGói miễn phí\n{text}\nNgôn ngữ",
+                    found=True, weekly_used_pct=expected_pct, extra_left=expected_left,
+                )
+
+    def test_vietnamese_partial_or_unrelated_never_marks_found(self):
+        for text in [
+            "Gói miễn phí",
+            "Mức sử dụng\nGói miễn phí\nToken bổ sung\nKhông bao giờ hết hạn\nĐã dùng 0% (còn 1 tỷ token)",
+            "Cài đặt\nChung\nGiảm giá 100%",
+        ]:
+            with self.subTest(text=text):
+                result = self.fields(text, found=False)
+                self.assertNotIn("weekly_used_pct", result)
+
+    def test_vietnamese_profile_and_language_excluded(self):
+        result = self.fields(
+            "Hồ sơ\nĐã dùng 99%\nMức sử dụng\nGói miễn phí\nĐã dùng 0%\nNgôn ngữ\nĐã dùng 88%",
+            found=True, weekly_used_pct=0,
+        )
+        self.assertNotIn("99%", result["raw"])
+        self.assertNotIn("88%", result["raw"])
 
 
 if __name__ == "__main__":

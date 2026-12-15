@@ -5,6 +5,7 @@ Run: python tests/test_composer_send_browser.py [--root /path/to/candidate]
 import argparse
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -21,12 +22,19 @@ spec = importlib.util.spec_from_file_location('composer_send_candidate', root / 
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
-with tempfile.TemporaryDirectory(prefix='muse-send-test-', dir=Path.home()) as home:
+chromium = (os.environ.get('MUSE2API_CHROMIUM')
+            or shutil.which('chromium') or shutil.which('google-chrome')
+            or next((p for p in (
+                r'C:\Program Files\Google\Chrome\Application\chrome.exe',
+                r'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe',
+            ) if Path(p).is_file()), None))
+temp_root = None if os.name == 'nt' else Path.home()
+with tempfile.TemporaryDirectory(prefix='muse-send-test-', dir=temp_root, ignore_cleanup_errors=True) as home:
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
     cfg = SimpleNamespace(
-        chromium=shutil.which('chromium') or shutil.which('google-chrome'),
+        chromium=chromium,
         cdp_port=port, home_dir=str(Path.home()), extra_path='',
         profile_dir=home + '/profile', data_dir=home, download_dir=home + '/downloads')
     Path(cfg.download_dir).mkdir()
@@ -90,13 +98,13 @@ with tempfile.TemporaryDirectory(prefix='muse-send-test-', dir=Path.home()) as h
         print('PASS: retry uses the same scoped send control')
 
         for label, text, test_id in (
-            ('发送', '', ''), ('傳送', '', ''), ('', 'Send', ''),
-            ('', '', 'hatch-composer-send-button'), ('Send message', '', '')):
+            ('发送', '', ''), ('傳送', '', ''), ('Gửi', '', ''), ('Gửi tin nhắn', '', ''),
+            ('', 'Send', ''), ('', '', 'hatch-composer-send-button'), ('Send message', '', '')):
             fixture(label=label, text=text, test_id=test_id)
             page.js("document.querySelector('textarea').value='localized prompt'")
             assert engine._click_send() == 'clicked'
             assert_accepted('localized prompt')
-        print('PASS: English/Chinese labels, exact text and composer test IDs')
+        print('PASS: English/Chinese/Vietnamese labels, exact text and composer test IDs')
 
         for options, expected in (({'disabled': True}, 'disabled'),
                                   ({'aria_disabled': True}, 'disabled'),

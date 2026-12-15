@@ -23,7 +23,14 @@ root = args.root.resolve()
 sys.path.insert(0, str(root))
 from cdp import CDP
 
-with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) as home:
+chromium = (os.environ.get("MUSE2API_CHROMIUM")
+            or shutil.which("chromium") or shutil.which("google-chrome")
+            or next((p for p in (
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            ) if Path(p).is_file()), None))
+temp_root = None if os.name == "nt" else Path.home()
+with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=temp_root, ignore_cleanup_errors=True) as home:
     os.environ.update(MUSE2API_HOME=home, MUSE2API_PROFILE_ROOT=home)
     spec = importlib.util.spec_from_file_location("reference_engine_fixture", root / "engine.py")
     module = importlib.util.module_from_spec(spec)
@@ -32,18 +39,21 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
     if hasattr(Engine, "_ATTACHED_COUNT_JS"):
         count_script = Engine._ATTACHED_COUNT_JS
     else:
-        tree = ast.parse((root / "engine.py").read_text())
+        tree = ast.parse((root / "engine.py").read_text(encoding="utf-8"))
         count_script = next(n.value for n in ast.walk(tree) if isinstance(n, ast.Constant)
                             and isinstance(n.value, str) and "if (!composer) return 0" in n.value)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     log = open(Path(home) / "chromium.log", "wb")
-    proc = subprocess.Popen([shutil.which("chromium") or shutil.which("google-chrome"),
+    popen_kw = {"stdout": log, "stderr": log}
+    if os.name != "nt":
+        popen_kw["start_new_session"] = True
+    proc = subprocess.Popen([chromium,
                              "--headless=new", "--no-sandbox", "--disable-dev-shm-usage",
                              "--remote-allow-origins=*", "--remote-debugging-port=" + str(port),
                              "--user-data-dir=" + str(Path(home) / "browser"), "about:blank"],
-                            stdout=log, stderr=log, start_new_session=True)
+                            **popen_kw)
     session = requests.Session()
     session.trust_env = False
     page = None
@@ -59,9 +69,9 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
         assert page, "fixture Chromium did not start"
         page.send("Page.enable")
         page.send("Runtime.enable")
-        def fixture(legacy=False, history_only=False):
-            history = '<div class="chat-user-bubble"><button aria-label="Remove attachment"></button><input type="file"><img src="old.png"></div>'
-            buttons = "" if history_only else '<button aria-label="Remove attachment"></button>' * 2
+        def fixture(legacy=False, history_only=False, remove_label="Remove attachment"):
+            history = f'<div class="chat-user-bubble"><button aria-label="{remove_label}"></button><input type="file"><img src="old.png"></div>'
+            buttons = "" if history_only else f'<button aria-label="{remove_label}"></button>' * 2
             if legacy:
                 composer = '<form>' + buttons + '<div><textarea></textarea><input type="file" multiple><div data-testid="hatch-composer-placeholder-overlay"></div></div></form>'
             else:
@@ -75,6 +85,11 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
         if not args.probe_only:
             fixture(legacy=True)
             assert page.js(count_script) == 2
+            for label in ("Gỡ file đính kèm", "移除附件", "删除附件"):
+                fixture(remove_label=label)
+                assert page.js(count_script) == 2, f"{label} not counted"
+                fixture(history_only=True, remove_label=label)
+                assert page.js(count_script) == 0, f"{label} history counted"
             fixture(history_only=True)
             assert page.js(count_script) == 0, "history attachments counted as new uploads"
             fixture()
@@ -98,18 +113,22 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
             except Exception:
                 pass  # Browser may close the CDP socket before acknowledging.
             page.close()
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        if hasattr(os, "killpg"):
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        else:
+            proc.terminate()
         try:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        if hasattr(os, "killpg"):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         time.sleep(.2)
         log.close()

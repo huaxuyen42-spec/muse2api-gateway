@@ -759,10 +759,21 @@ class MuseEngine:
             return
         try:
             needs_nav = self.page.js("""(function(forChat){
-                var d = document.querySelector('[role="dialog"]');
+                var d = document.querySelector('[role="dialog"], [aria-modal="true"]');
                 if (d) {
-                    var b = d.querySelector('button[aria-label*="close" i], button');
-                    if (b) b.click();
+                    var b = Array.from(d.querySelectorAll('button[aria-label]')).find(function(x){
+                        return /(?:^|\\b)close\\b|^đóng$|关闭|關閉/iu.test((x.getAttribute('aria-label') || '').trim());
+                    });
+                    if (b) {
+                        b.click();
+                    } else {
+                        ['keydown', 'keyup'].forEach(function(k){
+                            d.dispatchEvent(new KeyboardEvent(k, {
+                                key: 'Escape', code: 'Escape', keyCode: 27, which: 27,
+                                bubbles: true, cancelable: true
+                            }));
+                        });
+                    }
                 }
                 var scope = document.querySelector('main,[class*="chat-scroll"],[class*="hatch-chat-scroll"]') || document.body;
                 var bubbleCount = scope ? scope.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]').length : 0;
@@ -919,29 +930,75 @@ class MuseEngine:
 
     _QUOTA_SETTINGS_JS = r"""(() => {
         const visible = e => e.getClientRects().length > 0
-            && getComputedStyle(e).visibility !== 'hidden';
-        const labels = ['Settings', '設定', '设置'];
-        const b = [...document.querySelectorAll('[data-testid="hatch-dock-more"]')].find(visible)
+            && getComputedStyle(e).visibility !== 'hidden'
+            && getComputedStyle(e).pointerEvents !== 'none';
+        // SSR renders hatch-dock-more before Radix attaches the menu trigger.
+        // Wait for menu-trigger attributes instead of clicking an unhydrated shell button.
+        const ready = e => visible(e)
+            && !e.disabled
+            && e.getAttribute('aria-disabled') !== 'true'
+            && (e.getAttribute('aria-haspopup') === 'menu' || e.hasAttribute('aria-expanded'));
+        const labels = ['Settings', '設定', '设置', 'Cài đặt'];
+        const b = [...document.querySelectorAll('[data-testid="hatch-dock-more"]')].find(ready)
             || [...document.querySelectorAll('button,[role=button]')].find(e =>
-                visible(e) && labels.includes((e.getAttribute('aria-label') || '').trim()));
+                ready(e) && labels.includes((e.getAttribute('aria-label') || '').trim()));
         if (!b) return null;
         const r = b.getBoundingClientRect();
         return JSON.stringify({x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)});
     })()"""
 
+    _QUOTA_DIAG_JS = r"""(() => {
+        const h = document.querySelector('[data-hatch-shell-hydration-state]');
+        const t = document.querySelector('[data-testid="hatch-dock-more"]');
+        const ds = [...document.querySelectorAll('[role=dialog],[aria-modal=true]')]
+            .filter(e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden');
+        return JSON.stringify({
+            lang: document.documentElement.lang || '',
+            hydration: h ? h.getAttribute('data-hatch-shell-hydration-state') : null,
+            trigger: t ? {
+                haspopup: t.getAttribute('aria-haspopup'),
+                expanded: t.getAttribute('aria-expanded'),
+                disabled: !!t.disabled,
+                visible: t.getClientRects().length > 0
+            } : null,
+            menus: document.querySelectorAll('[role=menu]').length,
+            menuitems: document.querySelectorAll('[role=menuitem]').length,
+            dialogs: ds.length,
+            dialogLen: ds[0] ? (ds[0].innerText || '').length : 0
+        });
+    })()"""
+
     _QUOTA_MENU_JS = r"""(() => {
         const visible = e => e.getClientRects().length > 0
-            && getComputedStyle(e).visibility !== 'hidden';
-        const labels = ['Settings', '設定', '设置'];
+            && getComputedStyle(e).visibility !== 'hidden'
+            && getComputedStyle(e).pointerEvents !== 'none';
+        const labels = ['Settings', '設定', '设置', 'Cài đặt'];
         const exact = e => labels.includes((e.textContent || '').trim());
-        // Menu items include a shortcut suffix (for example 設定Ctrl+,).
-        const b = [...document.querySelectorAll('[role=menuitem]')].find(e =>
-            visible(e) && (exact(e) || [...e.querySelectorAll('span,div')].some(exact)))
+        const hasSettingsShortcut = e => [...e.querySelectorAll('span,kbd,div')]
+            .some(c => /^(?:ctrl\+,|⌘,)$/i.test((c.textContent || '').trim()));
+        // Prefer the language-independent Ctrl+, / ⌘, shortcut when present;
+        // fall back to exact localized labels (menu items may append shortcut text).
+        const items = [...document.querySelectorAll('[role=menuitem]')].filter(visible);
+        const b = items.find(hasSettingsShortcut)
+            || items.find(e => exact(e) || [...e.querySelectorAll('span,div')].some(exact))
             || [...document.querySelectorAll('[role=menu] button,[role=menu] span,[role=menu] div')]
                 .find(e => visible(e) && exact(e));
         if (!b) return null;
+        const menu = b.closest('[role=menu]');
+        if (menu && menu.getAttribute('data-state') && menu.getAttribute('data-state') !== 'open') {
+            return null;
+        }
         const r = b.getBoundingClientRect();
-        return JSON.stringify({x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)});
+        if (!(r.width > 0 && r.height > 0)
+            || r.left < 0 || r.top < 0
+            || r.right > window.innerWidth || r.bottom > window.innerHeight) {
+            return null;
+        }
+        const cx = Math.round(r.x + r.width / 2);
+        const cy = Math.round(r.y + r.height / 2);
+        const hit = document.elementFromPoint(cx, cy);
+        if (!hit || (hit !== b && !b.contains(hit))) return null;
+        return JSON.stringify({x: cx, y: cy});
     })()"""
 
     _QUOTA_DIALOG_JS = r"""(() => {
@@ -959,6 +1016,10 @@ class MuseEngine:
                 self._click_point(pt['x'], pt['y'])
                 return
             if time.monotonic() >= deadline:
+                try:
+                    log.warning("Quota UI click timed out (%s): %s", error, self.page.js(self._QUOTA_DIAG_JS))
+                except Exception:  # noqa: BLE001
+                    pass
                 raise MuseGenerationError(error)
             time.sleep(0.15)
 
@@ -981,13 +1042,50 @@ class MuseEngine:
         try:
             self.ensure_page(cookies, expires, account_id=account_id)
             self._quota_click(self._QUOTA_SETTINGS_JS, '找不到设置入口（Settings／設定／设置）')
-            self._quota_click(self._QUOTA_MENU_JS, '设置菜单未出现可识别的设置项')
-            deadline = time.monotonic() + 12.0
+            menu_started = time.monotonic()
+            menu_deadline = menu_started + 8.0
+            retried_trigger = False
             while True:
-                parsed = self._parse_quota(self.page.js(self._QUOTA_DIALOG_JS) or '')
+                raw_menu = self.page.js(self._QUOTA_MENU_JS)
+                if raw_menu:
+                    pt = json.loads(raw_menu)
+                    self._click_point(pt['x'], pt['y'])
+                    break
+                if not retried_trigger and time.monotonic() - menu_started >= 1.5:
+                    # If the first click landed before the dock trigger reacted, re-click once when still closed.
+                    raw_trigger = self.page.js(self._QUOTA_SETTINGS_JS)
+                    if raw_trigger and not self.page.js("document.querySelectorAll('[role=menu]').length"):
+                        pt = json.loads(raw_trigger)
+                        self._click_point(pt['x'], pt['y'])
+                        retried_trigger = True
+                if time.monotonic() >= menu_deadline:
+                    try:
+                        log.warning("Quota UI click timed out (%s): %s",
+                                    '设置菜单未出现可识别的设置项', self.page.js(self._QUOTA_DIAG_JS))
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise MuseGenerationError('设置菜单未出现可识别的设置项')
+                time.sleep(0.15)
+            started = time.monotonic()
+            deadline = started + 12.0
+            retried_menu = False
+            while True:
+                dialog_txt = self.page.js(self._QUOTA_DIALOG_JS) or ''
+                parsed = self._parse_quota(dialog_txt)
                 if parsed['found']:
                     return parsed
+                if not dialog_txt and not retried_menu and time.monotonic() - started >= 1.5:
+                    # If Radix swallowed the first click during open animation, the menu is still open.
+                    raw_pt = self.page.js(self._QUOTA_MENU_JS)
+                    if raw_pt:
+                        pt = json.loads(raw_pt)
+                        self._click_point(pt['x'], pt['y'])
+                        retried_menu = True
                 if time.monotonic() >= deadline:
+                    try:
+                        log.warning("Quota dialog timed out: %s", self.page.js(self._QUOTA_DIAG_JS))
+                    except Exception:  # noqa: BLE001
+                        pass
                     raise MuseGenerationError('额度面板未读到有效用量；旧缓存未覆盖')
                 time.sleep(0.2)
         finally:
@@ -995,19 +1093,19 @@ class MuseEngine:
 
     @staticmethod
     def _parse_quota(txt: str) -> dict:
-        """Parse English, traditional Chinese and simplified Chinese usage text."""
+        """Parse English, Vietnamese, traditional Chinese and simplified Chinese usage text."""
         normalized = unicodedata.normalize('NFKC', txt or '')
-        lines = [ln.strip() for ln in normalized.splitlines() if ln.strip()]
+        lines = [re.sub(r'\s+', ' ', ln).strip() for ln in normalized.splitlines() if ln.strip()]
         # Avoid unrelated account/profile text before the Usage section.
         start = next((i + 1 for i, ln in enumerate(lines)
-                      if ln.lower() in ('usage', '用量', '使用量')), 0)
+                      if ln.lower() in ('usage', '用量', '使用量', 'mức sử dụng')), 0)
         lines = lines[start:]
         end = next((i for i, ln in enumerate(lines)
-                    if ln.lower() in ('language', '语言', '語言')), len(lines))
+                    if ln.lower() in ('language', '语言', '語言', 'ngôn ngữ')), len(lines))
         lines = lines[:end]
         out: dict = {'raw': '\n'.join(lines[:40])}
         for ln in lines:
-            if re.fullmatch(r'.{1,60}?(?:\s+plan|計劃|计划|方案)', ln, re.I):
+            if re.fullmatch(r'(?:.{1,60}?(?:\s+plan|計劃|计划|方案)|gói\s+.{1,60})', ln, re.I):
                 out['plan'] = ln
                 break
         text = '\n'.join(lines)
@@ -1016,23 +1114,58 @@ class MuseEngine:
             reset = re.search(
                 r'(?:每(?:週|周|星期)|週|周)(?:上限|限額|限额|額度|额度)'
                 r'(?:會|会|將|将)?(?:於|于|在)\s*([^\n]+?)\s*(?:重設|重置)', text)
+        if not reset:
+            reset = re.search(r'Giới hạn hàng tuần(?:\s+sẽ)?\s+đặt lại vào\s+([^\n]+)', text, re.I)
         if reset:
             out['weekly_reset'] = reset.group(1).strip()
 
         extra_at = next((i for i, ln in enumerate(lines) if re.match(
-            r'^(?:(?:Additional|Extra)\s+tokens|(?:額外|额外)(?:的)?(?:符元|符記|代幣|代币|令牌|憑證|凭证|tokens))',
+            r'^(?:(?:Additional|Extra)\s+tokens|'
+            r'(?:額外|额外)(?:的)?(?:符元|符記|代幣|代币|令牌|憑證|凭证|tokens)|'
+            r'token\s+bổ\s+sung\b)',
             ln, re.I)), len(lines))
 
         def percentage(line):
-            m = re.search(r'(\d+(?:\.\d+)?)\s*%\s*(?:used\b|已(?:使)?用)', line, re.I)
+            m = re.search(r'(\d+(?:[.,]\d+)?)\s*%\s*(?:used\b|已(?:使)?用|đã\s+dùng\b)', line, re.I)
             if not m:
-                m = re.search(r'已(?:使)?用\s*(\d+(?:\.\d+)?)\s*%', line)
+                m = re.search(r'(?:已(?:使)?用|đã\s+dùng)\s*(\d+(?:[.,]\d+)?)\s*%', line, re.I)
             if not m:
                 return None
-            value = float(m.group(1))
+            value = float(m.group(1).replace(',', '.'))
             if not 0 <= value <= 100:
                 return None
             return int(value) if value.is_integer() else value
+
+        def normalize_extra_left(raw_left: str) -> str:
+            vi_left = re.fullmatch(
+                r'còn\s+(\d+(?:[.,]\d+)*)\s*(nghìn|ngàn|triệu|tỷ|tỉ|[kmb])?\s*tokens?',
+                raw_left, re.I)
+            if not vi_left:
+                return raw_left
+            num_str = vi_left.group(1)
+            unit_key = (vi_left.group(2) or '').lower()
+            units = {'nghìn': 'K', 'ngàn': 'K', 'k': 'K',
+                     'triệu': 'M', 'm': 'M', 'tỷ': 'B', 'tỉ': 'B', 'b': 'B', '': ''}
+            unit = units[unit_key]
+            if '.' in num_str and ',' in num_str:
+                cleaned = (num_str.replace('.', '').replace(',', '.')
+                           if num_str.rfind(',') > num_str.rfind('.')
+                           else num_str.replace(',', ''))
+            elif ',' in num_str:
+                cleaned = (num_str.replace(',', '')
+                           if not unit and re.fullmatch(r'\d{1,3}(?:,\d{3})+', num_str)
+                           else num_str.replace(',', '.'))
+            elif '.' in num_str:
+                cleaned = (num_str.replace('.', '')
+                           if not unit and re.fullmatch(r'\d{1,3}(?:\.\d{3})+', num_str)
+                           else num_str)
+            else:
+                cleaned = num_str
+            if not re.fullmatch(r'\d+(?:\.\d+)?', cleaned):
+                return raw_left
+            val = float(cleaned)
+            formatted = str(int(val)) if val.is_integer() else f'{val:.6f}'.rstrip('0').rstrip('.')
+            return f'{formatted}{unit} tokens left'
 
         for ln in lines[:extra_at]:
             value = percentage(ln)
@@ -1045,9 +1178,9 @@ class MuseEngine:
                 out['extra_used_pct'] = value
                 left = re.search(r'\(([^)]+)\)', ln)
                 if left:
-                    out['extra_left'] = left.group(1).strip()
+                    out['extra_left'] = normalize_extra_left(left.group(1).strip())
                 break
-        if re.search(r'Never expires|永不過期|永不过期', text, re.I):
+        if re.search(r'Never expires|永不過期|永不过期|không bao giờ hết hạn', text, re.I):
             out['extra_expires'] = 'never'
         # A plan label alone is not a successful quota read. Preserve old cache.
         out['found'] = 'weekly_used_pct' in out
@@ -1112,7 +1245,7 @@ class MuseEngine:
             ta = Array.from(document.querySelectorAll('textarea')).find(visible);
         }
         if (!ta) return null;
-        var label = /^(?:send(?:\s+message)?|发送(?:消息)?|發送(?:訊息)?|傳送(?:訊息)?|送出)$/i;
+        var label = /^(?:send(?:\s+message)?|gửi(?:\s+tin\s+nhắn)?|发送(?:消息)?|發送(?:訊息)?|傳送(?:訊息)?|送出)$/iu;
         var testId = /^(?:hatch-composer-send-button|composer-send-button|send-button)$/i;
         function isSend(b){
             // The Send button itself uses the bg-chat-user-bubble color class.
@@ -1779,7 +1912,7 @@ class MuseEngine:
         "{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,cancelable:true}));});"
         "var d=document.querySelector('[role=dialog],[aria-modal=true]');"
         "if(d){var c=[...d.querySelectorAll('button,[role=button]')].find(function(b){"
-        "return /^(?:close|\\u5173\\u95ed|\\u95dc\\u9589)$/i.test((b.getAttribute('aria-label')||'').trim());});"
+        "return /^(?:close|\\u0111\\u00f3ng|\\u5173\\u95ed|\\u95dc\\u9589)$/iu.test((b.getAttribute('aria-label')||'').trim());});"
         "if(c)c.click();}return 1;})()"
     )
 
@@ -1788,7 +1921,7 @@ class MuseEngine:
       var d=document.querySelector('[role=dialog],[aria-modal=true]');
       if(!d) return '';
       var c=[...d.querySelectorAll('button,[role=button]')].find(function(b){
-        return /^(?:close|\u5173\u95ed|\u95dc\u9589)$/i.test((b.getAttribute('aria-label')||'').trim());
+        return /^(?:close|\u0111\u00f3ng|\u5173\u95ed|\u95dc\u9589)$/iu.test((b.getAttribute('aria-label')||'').trim());
       });
       if(!c) return '';
       var r=c.getBoundingClientRect();
@@ -2031,23 +2164,6 @@ class MuseEngine:
                     f"读取本地参考图失败: {type(exc).__name__}") from exc
         raise MuseGenerationError("参考图必须是 URL、Data URL、本地图片或有效 Base64")
 
-    def _clear_attachments(self):
-        """清除聊天输入框里遗留的附件缩略图（兼容中/英文 UI）。"""
-        try:
-            self.page.js(
-                "(function(){"
-                "var btns=Array.from(document.querySelectorAll('button[aria-label]')).filter(function(b){"
-                "var al=b.getAttribute('aria-label')||'';"
-                "return /remove\\s*attachment|移除附件|删除附件|移除|删除/i.test(al);"
-                "});"
-                "btns.forEach(function(b){b.click();});"
-                "Array.from(document.querySelectorAll('input[type=\"file\"]')).forEach(function(inp){inp.value='';});"
-                "return btns.length;"
-                "})()")
-            time.sleep(0.3)
-        except Exception:
-            pass
-
     # 新版 muse 页面已没有 hatch-composer-placeholder-overlay，也不包 <form>：
     # 输入框所在容器是 textarea 往上第二层，附件的「Remove attachment」按钮在那里。
     # 旧结构（overlay / form）优先，新结构从 textarea 逐级向上找最近的一层。
@@ -2066,6 +2182,46 @@ class MuseEngine:
         }
     """
 
+    _ATTACHMENT_BUTTONS_JS = _COMPOSER_ROOTS_JS + """
+        function __composerAttachmentButtons(){
+            var rx = /remove\\s*attachment|移除附件|删除附件|gỡ\\s*(?:file|tệp)\\s*đính\\s*kèm/iu;
+            var bubble = '[class*=chat-user-bubble], [class*="group/msg"], [class*=hatch-chat-groupable-bubble]';
+            var roots = __composerRoots();
+            for (var r of roots) {
+                var btns = Array.from(r.querySelectorAll('button[aria-label]')).filter(function(b){
+                    return rx.test((b.getAttribute('aria-label') || '').trim()) && !b.closest(bubble);
+                });
+                if (btns.length) return btns;
+            }
+            return [];
+        }
+    """
+
+    _CLEAR_ATTACHMENTS_JS = "(function(){" + _ATTACHMENT_BUTTONS_JS + """
+        var btns = __composerAttachmentButtons();
+        btns.forEach(function(b){ b.click(); });
+        var roots = __composerRoots();
+        var bubble = '[class*=chat-user-bubble], [class*="group/msg"], [class*=hatch-chat-groupable-bubble]';
+        for (var r of roots) {
+            var inputs = Array.from(r.querySelectorAll('input[type="file"]')).filter(function(inp){
+                return !inp.closest(bubble);
+            });
+            if (inputs.length) {
+                inputs.forEach(function(inp){ inp.value = ''; });
+                break;
+            }
+        }
+        return btns.length;
+    })()"""
+
+    def _clear_attachments(self):
+        """清除聊天输入框里遗留的附件缩略图（仅限 composer 内，兼容中/英/越 UI）。"""
+        try:
+            self.page.js(self._CLEAR_ATTACHMENTS_JS)
+            time.sleep(0.3)
+        except Exception:
+            pass
+
     _FILE_INPUT_JS = "(function(){" + _COMPOSER_ROOTS_JS + """
         var inputs = Array.from(document.querySelectorAll('input[type="file"]'));
         var roots = __composerRoots();
@@ -2076,17 +2232,8 @@ class MuseEngine:
         return null;
     })()"""
 
-    _ATTACHED_COUNT_JS = "(function(){" + _COMPOSER_ROOTS_JS + """
-        var rx = /remove\\s*attachment|移除附件|删除附件/i;
-        var bubble = '[class*=chat-user-bubble], [class*="group/msg"], [class*=hatch-chat-groupable-bubble]';
-        var roots = __composerRoots();
-        for (var r of roots) {
-            var n = Array.from(r.querySelectorAll('button[aria-label]')).filter(function(b){
-                return rx.test(b.getAttribute('aria-label') || '') && !b.closest(bubble);
-            }).length;
-            if (n) return n;
-        }
-        return 0;
+    _ATTACHED_COUNT_JS = "(function(){" + _ATTACHMENT_BUTTONS_JS + """
+        return __composerAttachmentButtons().length;
     })()"""
 
     def _set_input_files(self, paths: list[str]):
