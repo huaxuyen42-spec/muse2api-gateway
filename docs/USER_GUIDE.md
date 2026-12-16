@@ -55,6 +55,16 @@ curl.exe -s http://127.0.0.1:18610/healthz
 
 > **Ngôn ngữ giao diện `muse.ai`:** Không bắt buộc chuyển tài khoản Muse sang tiếng Anh. Muse Gateway hỗ trợ trực tiếp giao diện **tiếng Việt**, **tiếng Anh** và **tiếng Trung** cho đọc quota, đính kèm ảnh tham chiếu, gửi prompt và tải ảnh/video kết quả.
 
+### 3.1. Cơ chế tự gia hạn phiên One-Tap (30/90 ngày) và giới hạn thực tế
+
+- **Điều kiện kích hoạt:** Khi nhập cookie từ trình duyệt đã lưu đăng nhập `muse.ai` (qua Extension của Gateway hoặc `tools\get_muse_cookie.py`) có kèm cookie `__Host-hatch_one_tap` còn hạn (hiển thị nhãn `免密✓` / `OT✓` tại cột thời hạn trên `/admin`).
+- **Cách hoạt động:** Ngoài chu kỳ gia hạn thuê bao VM 48 giờ (`hatch_vml`), tiến trình bảo trì nền 15 phút của Gateway sẽ chủ động gọi giao thức One-Tap gốc khi `hatch_sess` / thiết bị còn dưới 15 ngày hoặc `__Host-hatch_one_tap` còn dưới 30 ngày (đồng thời thử phục hồi đúng 1 lần khi `/api/session` trả `HTTP 401`) để nhận lại `hatch_sess` mới (~30 ngày) và `__Host-hatch_one_tap` mới (~90 ngày) qua đúng proxy riêng của từng tài khoản. Nếu gia hạn thất bại, cookie hợp lệ hiện có vẫn được giữ nguyên và hệ thống không lặp lại liên tục.
+- **Không có hiệu lực vĩnh viễn — khi nào vẫn cần đăng nhập thủ công:** Cookie **không** tồn tại vĩnh viễn. Bạn vẫn phải mở `muse.ai` đăng nhập lại và nhập lại cookie mới vào `/admin` trong các trường hợp sau:
+  1. Cookie nhập ban đầu không chứa `__Host-hatch_one_tap`.
+  2. Máy tắt hoặc không chạy Gateway quá thời hạn sống thực tế của `__Host-hatch_one_tap` (~90 ngày).
+  3. Bạn chủ động bấm **Đăng xuất** hoặc đổi mật khẩu/thông tin bảo mật trên `muse.ai`.
+  4. Phía `muse.ai` thu hồi phiên từ máy chủ, yêu cầu xác thực hai yếu tố (**2FA**), hoặc yêu cầu xác nhận kích hoạt lại tài khoản.
+
 ---
 
 ## 4. Xử lý lỗi thường gặp
@@ -70,18 +80,20 @@ curl.exe -s http://127.0.0.1:18610/healthz
 
 ## 5. Cập nhật và bảo toàn dữ liệu
 
-Trước khi cập nhật mã nguồn Gateway, hãy dừng Gateway (khi không còn tác vụ đang chạy) và sao lưu:
-- `.env` (chứa khóa `MUSE2API_KEY` và cấu hình cổng/Chrome).
-- Thư mục `data/` (chứa danh sách tài khoản, cookie và media tạm).
+Muse Gateway chạy ở chế độ **FlowKit managed deployment** (`MUSE2API_MANAGED_DEPLOYMENT=1` mặc định): trang `/admin` chỉ kiểm tra phiên bản từ kho `huaxuyen42-spec/muse2api-gateway` và **khóa cứng** các thao tác tự nâng cấp/ghi đè trực tuyến (`HTTP 409`) để tránh làm mất các bản vá tương thích với FlowKit.
 
-Sau đó kéo mã nguồn mới và cập nhật gói:
+Để cập nhật Gateway đúng cách:
+
+1. Đảm bảo không còn tác vụ tạo ảnh/video nào đang chạy rồi bấm **Tắt Muse** trên giao diện FlowKit (hoặc dừng tiến trình Gateway).
+2. Sao lưu dự phòng `.env` (chứa `MUSE2API_KEY`) và thư mục `data/` (chứa tài khoản, cookie và media tạm).
+3. Mở PowerShell tại thư mục Muse Gateway (`muse2api-czg`) và kéo mã nguồn mới bằng `git pull --ff-only`:
 
 ```powershell
 git pull --ff-only
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Các file `.env` và `data/` nằm ngoài Git nên không bị ghi đè khi chạy `git pull --ff-only`.
+4. Bấm **Khởi động Muse** lại từ giao diện FlowKit. Các file `.env` và `data/` nằm ngoài Git nên không bị ghi đè khi chạy `git pull --ff-only`.
 
 ---
 
