@@ -2061,6 +2061,7 @@ class MuseEngine:
         if re.search(
                 r"(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成)|"
                 r"(?:生成|制作|渲染|处理)[^。！？!?\n]{0,12}(?:失败|未成功)|"
+                r"\b(?:không\s+thể|chưa\s+thể|không\s+(?:tạo|sinh|dựng)\s+được|thất\s+bại)\b|"
                 r"\b(?:not|never|hasn['’]t|wasn['’]t|isn['’]t)\s+(?:(?:be|been|successfully)\s+){0,3}"
                 r"(?:generated|created|completed|ready)|"
                 r"\b(?:no|without)\s+(?:video|clip|image|picture|animation)\b"
@@ -2073,6 +2074,12 @@ class MuseEngine:
         return bool(re.search(
             r"\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|"
             r"generated\s+.*image|verified\s+generated|artifact|"
+            r"(?:^|[。.!！\n])\s*我?已经?按照?[^，,。.!！？?；;\n]{1,48}(?:作为|用作)"
+            r"(?:第一帧|首帧)(?:参考图)?生成了?(?:视频)?(?=\s*(?:[，,。.!！；;]|$))|"
+            r"(?:^|[.!\n])\s*(?:mình\s+)?đã\s+(?:tạo|dựng|sinh)\s+video[^.!?\n]{0,60}"
+            r"(?:khung\s+hình\s+đầu|ảnh\s+đầu\s+tiên|first\s+frame)|"
+            r"(?:^|[.!\n])\s*(?:i(?:'ve|\s+have)\s+)?generated\s+(?:the\s+|a\s+)?video\s+"
+            r"(?:using|with|from)\b[^.!?\n]{0,60}\bfirst\s+frame\b|"
             r"^(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)(?:[，。！\s]|$)|"
             r"(?:视频|影片|短片|图片|图像)[^。！？!?\n]{0,40}"
             r"(?:已(?:经)?(?:成功)?生成|生成(?:成功|好了|完毕|完成)|已(?:经)?完成|做好了)|"
