@@ -163,6 +163,9 @@ def _write(path: str, obj):
 class Store:
     def __init__(self, cfg):
         self.cfg = cfg
+        self._last_task_disk_write = 0.0
+        self._tasks_dirty = False
+        self._flushed_progress: dict[str, float] = {}
         self.accounts: list[dict] = _read(cfg.accounts_file, [])
         for a in self.accounts:
             ck, ce = clean_auth_cookies(a.get("cookies"), a.get("cookies_exp"))
@@ -405,6 +408,10 @@ class Store:
                     "expiring": expiring, "expired": expired}
 
     # ---------- 任务 ----------
+    TASK_PROGRESS_ONLY_FIELDS = frozenset({"progress", "queue_elapsed"})
+    TASK_WRITE_MIN_INTERVAL_SEC = 3.0
+    TASK_PROGRESS_FLUSH_DELTA = 10.0
+
     def create_task(self, kind: str, prompt: str, **fields) -> dict:
         with _LOCK:
             tid = "task_" + uuid.uuid4().hex[:20]
@@ -414,6 +421,10 @@ class Store:
             t.update(fields)
             _write(self.cfg.tasks_file, {**self.tasks, tid: t})
             self.tasks[tid] = t
+            self._last_task_disk_write = time.monotonic()
+            self._tasks_dirty = False
+            if isinstance(t.get("progress"), (int, float)):
+                self._flushed_progress[tid] = float(t["progress"])
             return t
 
     def update_task(self, tid: str, **kw):
@@ -423,23 +434,57 @@ class Store:
                 return None
             updated = dict(t, **kw)
             updated["updated_at"] = int(time.time())
-            _write(self.cfg.tasks_file, {**self.tasks, tid: updated})
-            t.update(updated)
+            progress_only = bool(kw) and set(kw.keys()) <= self.TASK_PROGRESS_ONLY_FIELDS
+            now_mono = time.monotonic()
+            new_progress = float(updated.get("progress") or 0)
+            last_flushed = self._flushed_progress.get(tid, float(t.get("progress") or 0))
+            should_flush = (
+                not progress_only
+                or abs(new_progress - last_flushed) >= self.TASK_PROGRESS_FLUSH_DELTA
+                or (now_mono - self._last_task_disk_write) >= self.TASK_WRITE_MIN_INTERVAL_SEC
+            )
+            if should_flush:
+                _write(self.cfg.tasks_file, {**self.tasks, tid: updated})
+                t.update(updated)
+                self._last_task_disk_write = now_mono
+                self._tasks_dirty = False
+                self._flushed_progress[tid] = new_progress
+            else:
+                t.update(updated)
+                self._tasks_dirty = True
             return t
 
+    def flush_tasks(self) -> bool:
+        """Persist any pending throttled progress updates to disk (e.g. on shutdown)."""
+        with _LOCK:
+            if not self._tasks_dirty:
+                return False
+            _write(self.cfg.tasks_file, self.tasks)
+            self._last_task_disk_write = time.monotonic()
+            self._tasks_dirty = False
+            for tid, task in self.tasks.items():
+                if isinstance(task.get("progress"), (int, float)):
+                    self._flushed_progress[tid] = float(task["progress"])
+            return True
+
     def get_task(self, tid: str) -> dict | None:
-        return self.tasks.get(tid)
+        with _LOCK:
+            return self.tasks.get(tid)
 
     def list_tasks(self, limit: int = 50) -> list[dict]:
-        items = sorted(self.tasks.values(),
-                       key=lambda t: t.get("created_at") or 0, reverse=True)
-        return items[:limit]
+        with _LOCK:
+            items = sorted(self.tasks.values(),
+                           key=lambda t: t.get("created_at") or 0, reverse=True)
+            return items[:limit]
 
     def delete_task(self, tid: str) -> bool:
         with _LOCK:
             if tid in self.tasks:
                 del self.tasks[tid]
+                self._flushed_progress.pop(tid, None)
                 _write(self.cfg.tasks_file, self.tasks)
+                self._last_task_disk_write = time.monotonic()
+                self._tasks_dirty = False
                 return True
             return False
 
@@ -450,5 +495,8 @@ class Store:
             keep_ids = {t["id"] for t in items[:keep]}
             removed = len(self.tasks) - len(keep_ids)
             self.tasks = {k: v for k, v in self.tasks.items() if k in keep_ids}
+            self._flushed_progress = {k: v for k, v in self._flushed_progress.items() if k in keep_ids}
             _write(self.cfg.tasks_file, self.tasks)
+            self._last_task_disk_write = time.monotonic()
+            self._tasks_dirty = False
             return max(0, removed)

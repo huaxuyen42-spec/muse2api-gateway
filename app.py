@@ -3349,3 +3349,4 @@ async def _startup():
 def _shutdown():
     IMPORT_HELPER.shutdown()
     engine.stop()
+    store.flush_tasks()
