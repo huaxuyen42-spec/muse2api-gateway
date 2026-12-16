@@ -1656,10 +1656,33 @@ async function rotateKey(){
 }
 
 /* ================= 额度显示 ================= */
+function videoLimitTag(a){
+  if (!a || !a.video_limit_kind || !a.video_limit_until) return '';
+  const weekly = a.video_limit_kind === 'WEEKLY_VIDEO_LIMIT';
+  const lbl = LANG === 'en'
+    ? (weekly ? 'WkVidLim' : '24hVidLim')
+    : (weekly ? '视频周限' : '视频24h限');
+  const mode = a.video_limit_reset_known
+    ? (LANG === 'en' ? 'Resets: ' : '恢复时间：')
+    : (LANG === 'en' ? 'Next check: ' : '下次探测：');
+  let tip = (LANG === 'en'
+    ? (weekly ? 'Weekly video generation limit reached (image/chat still available).\n' : '24h video generation limit reached (image/chat still available).\n')
+    : (weekly ? '已触达每周视频生成上限（生图/对话仍可用）。\n' : '已触达 24 小时视频生成上限（生图/对话仍可用）。\n'))
+    + mode + fmtTime(a.video_limit_until);
+  if (a.video_scheduled_task) {
+    tip += LANG === 'en'
+      ? '\n⚠️ Muse created a 3h recurring Scheduled Task in that thread.'
+      : '\n⚠️ Muse 在会话中创建了每 3 小时重试的定时任务。';
+  }
+  const warn = a.video_scheduled_task ? '⏰' : '';
+  return `<div style="margin-top:2px"><span class="badge warn" style="font-size:10px;padding:1px 5px" title="${esc(tip)}">${lbl}${warn}</span></div>`;
+}
+
 function quotaBadge(a){
   const q = a.quota;
+  const vlim = videoLimitTag(a);
   if (!q || !q.found){
-    return '<span class="badge mute" title="还没查过。点「操作」里的「额度」实时查询">未查</span>';
+    return '<span class="badge mute" title="还没查过。点「操作」里的「额度」实时查询">未查</span>' + vlim;
   }
   const pct = (q.weekly_used_pct != null) ? q.weekly_used_pct : null;
   const cls = pct == null ? 'info' : pct < 50 ? 'ok' : pct < 80 ? 'warn' : 'bad';
@@ -1672,7 +1695,7 @@ function quotaBadge(a){
   if (q.checked_at && Date.now()/1000 - q.checked_at > 3600) title += '\n额度数据已超过 1 小时，需重新查询';
   const main = pct != null ? `${plan} · 已用 ${pct}%` : plan;
   const age = q.checked_at ? `<div class="mono" style="font-size:10px;color:var(--muted);margin-top:2px">查询 ${ago(q.checked_at)}</div>` : '';
-  const sub = (q.extra_left ? `<div class="mono" style="font-size:11px;color:var(--muted);margin-top:2px">+${esc(q.extra_left)}</div>` : '') + age;
+  const sub = (q.extra_left ? `<div class="mono" style="font-size:11px;color:var(--muted);margin-top:2px">+${esc(q.extra_left)}</div>` : '') + age + vlim;
   return `<span class="badge ${cls}" title="${esc(title)}">${esc(main)}</span>${sub}`;
 }
 

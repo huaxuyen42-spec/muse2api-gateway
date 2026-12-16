@@ -222,6 +222,15 @@ class MuseQuotaError(MuseGenerationError):
     pass
 
 
+class MuseVideoLimitError(MuseGenerationError):
+    """Account hit a video-only generation limit (weekly/7-day or 24-hour); image/chat remain usable."""
+
+    def __init__(self, message: str, *, limit_kind: str = "WEEKLY_VIDEO_LIMIT", scheduled_task: bool = False):
+        super().__init__(message)
+        self.limit_kind = limit_kind
+        self.scheduled_task = scheduled_task
+
+
 class MuseProxyError(MuseGenerationError):
     """The account's configured proxy failed; this is not Cookie invalidation."""
 
@@ -1696,6 +1705,7 @@ class MuseEngine:
         stable_src, stable_n = "", 0
         last_txt, txt_stable = "", 0
         refusal_last, refusal_stable = "", 0
+        limit_last, limit_stable = "", 0
         seen_stop = False
         previous_state = None
         last_activity = t_start
@@ -1809,6 +1819,32 @@ class MuseEngine:
                 elif unsent and elapsed > 60.0:
                     raise MuseGenerationError("提示词没有发出去（%s 仍在输入框里），终止等待并换号重试" % unsent)
 
+            if expect == "video":
+                # System banner (e.g. "Muse: You’ve reached your weekly video generation limit. Upgrade now...")
+                # may render outside agent bubbles or inside the new agent bubble. Check current reply first,
+                # then unambiguous system banner in page tail so we fast-fail (~4s) instead of stalling 600s.
+                limit_probe = cur_txt if cur_cnt > base_agent_cnt else ""
+                limit_kind, limit_msg = self.detect_video_limit_text(limit_probe)
+                if not limit_kind and tail:
+                    sys_kind, sys_msg = self.detect_system_video_limit_banner(tail)
+                    if sys_kind:
+                        limit_kind, limit_msg = sys_kind, sys_msg
+                if limit_kind and not has_stop and len(atts) <= base_att_cnt:
+                    sig_lim = f"{limit_kind}:{limit_msg}"
+                    if sig_lim == limit_last:
+                        limit_stable += 1
+                    else:
+                        limit_last, limit_stable = sig_lim, 0
+                    if limit_stable >= 2 and elapsed > 3.0:
+                        sched = self.scheduled_task_detected(cur_txt if cur_cnt > base_agent_cnt else tail)
+                        raise MuseVideoLimitError(
+                            f"账号触达视频生成限额 ({limit_kind}): {limit_msg}",
+                            limit_kind=limit_kind,
+                            scheduled_task=sched,
+                        )
+                else:
+                    limit_last, limit_stable = "", 0
+
             if re.search(r"额度不足|积分不足|out of credits|达到上限|token limit", tail, re.I):
                 raise MuseQuotaError("账号额度不足")
             # A Stop button is also shown for messages never acknowledged by the gateway.
@@ -1887,9 +1923,87 @@ class MuseEngine:
         match = cls._VIDEO_REGION_VI_RE.search(clean.removeprefix("模型未生成媒体，仅返回文本: "))
         return match["reason"] if match else ""
 
-    @staticmethod
-    def _media_status_pending(text: str) -> bool:
+    _WEEKLY_VIDEO_LIMIT_RE = re.compile(
+        r"(?:"
+        r"you['’ʼ]?ve\s+reached\s+your\s+weekly\s+video\s+generation\s+limit"
+        r"|\b(?:reached|hit|exceeded)\s+(?:(?:your|the)\s+)?(?:weekly|7[- ]day)\s+video\s+(?:generation\s+)?(?:limit|quota)\b"
+        r"|\b(?:weekly|7[- ]day)\s+video\s+(?:generation\s+)?(?:limit|quota)\s+(?:has\s+been\s+|is\s+)?(?:reached|exceeded|exhausted|used\s+up)\b"
+        r"|\bvideo\s+generation\s+(?:is\s+)?(?:blocked|paused|limited)\s+(?:by|due\s+to)\s+(?:(?:your|the)\s+)?(?:weekly|7[- ]day)\s+(?:video\s+)?(?:limit|quota)\b"
+        r"|\b(?:chạm|đạt|hết|vượt|bị\s+chặn\s+bởi)\s+(?:(?:đến|mức|ngưỡng)\s+)?(?:giới\s+hạn|hạn\s+mức)\s+(?:tạo|sinh)?\s*video\s+(?:trong\s+)?(?:7\s*ngày|bảy\s*ngày|hàng\s+tuần|hằng\s+tuần|mỗi\s+tuần|tuần\s+này|tuần)\b"
+        r"|\b(?:giới\s+hạn|hạn\s+mức)\s+(?:tạo|sinh)?\s*video\s+(?:trong\s+)?(?:7\s*ngày|bảy\s*ngày|hàng\s+tuần|hằng\s+tuần|tuần\s+này|tuần)\s+(?:đã\s+(?:hết|đạt|chạm)|vẫn\s+chưa\s+mở\s+lại|chưa\s+mở\s+lại)\b"
+        r"|(?:每周|每週|本周|本週|7\s*天|七天)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限)[^。！？!?\n]{0,16}(?:已达|已用完|耗尽|达到上限|用完|受限)"
+        r"|(?:已达|达到|触达|超出)[^。！？!?\n]{0,12}(?:每周|每週|本周|本週|7\s*天|七天)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限)"
+        r")",
+        re.I,
+    )
+
+    _DAILY_VIDEO_LIMIT_RE = re.compile(
+        r"(?:"
+        r"\b(?:hết|đạt|chạm|vượt|bị\s+chặn\s+bởi)\s+(?:(?:đến|mức|ngưỡng)\s+)?(?:giới\s+hạn|hạn\s+mức)\s+(?:tạo|sinh)?\s*video\s+(?:trong\s+)?(?:24\s*giờ|24h|hằng\s+ngày|hàng\s+ngày|mỗi\s+ngày|ngày)\b"
+        r"|\b(?:giới\s+hạn|hạn\s+mức)\s+(?:tạo|sinh)?\s*video\s+(?:trong\s+)?(?:24\s*giờ|24h|hằng\s+ngày|hàng\s+ngày)\s+(?:vẫn\s+chưa\s+mở\s+lại|chưa\s+mở\s+lại|đã\s+hết|đã\s+đạt)\b"
+        r"|\bdaily\s+(?:video\s+(?:generation\s+)?|budget\s+)?(?:limit|quota)\s+(?:has\s+been\s+|is\s+)?(?:reached|exhausted|exceeded)\b"
+        r"|\b(?:reached|hit|exceeded)\s+(?:(?:your|the)\s+)?(?:daily|rolling\s+24[- ]?h(?:our)?|24[- ]?h(?:our)?)\s+(?:video\s+(?:generation\s+)?|budget\s+)?(?:limit|quota)\b"
+        r"|\bvideo\s+generation\s+(?:failed\s+due\s+to|blocked\s+by)\s+(?:the\s+)?(?:daily|24[- ]?h(?:our)?)\s+(?:budget\s+|video\s+)?(?:limit|quota)\b"
+        r"|\b(?:rolling\s+)?24[- ]?h(?:our)?\s+video\s+(?:generation\s+)?(?:limit|quota)\s+(?:has\s+been\s+|is\s+)?(?:reached|exhausted|exceeded)\b"
+        r"|\bblocked\s+video\s+generation\s+pending\s+24[- ]?hour\s+limit\s+reset\b"
+        r"|(?:滚动\s*24\s*小时|每日|每天|今日|今天|24\s*小时)(?:的)?(?:视频|影片)?(?:生成)?(?:次数|额度|限额|上限|配额)[^。！？!?\n]{0,18}(?:已达|已用完|耗尽|达到上限|用完|已满|不足)"
+        r")",
+        re.I,
+    )
+
+    _SYSTEM_WEEKLY_BANNER_RE = re.compile(
+        r"you['’ʼ]?ve\s+reached\s+your\s+weekly\s+video\s+generation\s+limit\.\s*upgrade\s+now\s+to\s+create\s+more\s+videos",
+        re.I,
+    )
+
+    _SCHEDULED_TASK_RE = re.compile(
+        r"(?:"
+        r"\bview\s+scheduled\s+task\b"
+        r"|\bscheduled\s+task\b[\s\S]{0,160}\b(?:video|limit|giới\s+hạn|chạy\s+lại|tạo\s+lại)\b"
+        r"|\bhẹn\s+(?:tự\s+)?chạy\s+lại\b"
+        r"|\bcứ\s+3\s*giờ\s+thử\s+(?:lại\s+)?một\s+lần\b"
+        r"|\bevery\s+3\s*hours?\b"
+        r"|定时任务|额度恢复后(?:再|自动)?(?:生成|重试)"
+        r")",
+        re.I,
+    )
+
+    @classmethod
+    def scheduled_task_detected(cls, text: str) -> bool:
+        clean = unicodedata.normalize("NFC", text or "")
+        return bool(clean and cls._SCHEDULED_TASK_RE.search(clean))
+
+    @classmethod
+    def detect_video_limit_text(cls, text: str) -> tuple[str, str]:
+        clean = cls._clean_model_text(unicodedata.normalize("NFC", text or ""), limit=1200)
+        if not clean:
+            return "", ""
+        body = clean.removeprefix("模型未生成媒体，仅返回文本: ")
+        if cls._WEEKLY_VIDEO_LIMIT_RE.search(body):
+            return "WEEKLY_VIDEO_LIMIT", body[:360]
+        if cls._DAILY_VIDEO_LIMIT_RE.search(body):
+            return "LIMIT_REACHED", body[:360]
+        # Scheduled task card expressly waiting for video limit to reopen (when 24h vs 7d wasn't repeated in card title)
+        if cls._SCHEDULED_TASK_RE.search(body) and re.search(
+            r"(?:khi\s+(?:hết\s+)?(?:giới\s+hạn|hạn\s+mức)\s+(?:tạo\s+)?video\s*(?:mở\s+lại)?|when\s+(?:the\s+)?video\s+(?:generation\s+)?limit\s+resets?)",
+            body, re.I,
+        ):
+            return "LIMIT_REACHED", body[:360]
+        return "", ""
+
+    @classmethod
+    def detect_system_video_limit_banner(cls, tail: str) -> tuple[str, str]:
+        clean = cls._clean_model_text(unicodedata.normalize("NFC", tail or ""), limit=1200)
+        m = cls._SYSTEM_WEEKLY_BANNER_RE.search(clean)
+        if m:
+            return "WEEKLY_VIDEO_LIMIT", m.group(0)
+        return "", ""
+
+    @classmethod
+    def _media_status_pending(cls, text: str) -> bool:
         """A success claim can precede an attachment; it is never delivery proof."""
+        if cls.detect_video_limit_text(text)[0] or cls.scheduled_task_detected(text):
+            return False
         if re.search(
                 r"(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成)|"
                 r"(?:生成|制作|渲染|处理)[^。！？!?\n]{0,12}(?:失败|未成功)|"

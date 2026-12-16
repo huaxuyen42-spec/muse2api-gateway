@@ -216,6 +216,17 @@ class Store:
                     not _is_pos(ce.get(ONE_TAP_COOKIE)) or int(ce[ONE_TAP_COOKIE]) > now
                 )
                 item["one_tap_due"] = needs_one_tap_renewal(ck, ce, now)
+                v_until = a.get("video_limit_until")
+                if _is_pos(v_until) and int(v_until) > now:
+                    item["video_limit_kind"] = a.get("video_limit_kind") or "LIMIT_REACHED"
+                    item["video_limit_until"] = int(v_until)
+                    item["video_limit_reset_known"] = bool(a.get("video_limit_reset_known"))
+                    item["video_scheduled_task"] = bool(a.get("video_scheduled_task"))
+                else:
+                    item["video_limit_kind"] = None
+                    item["video_limit_until"] = None
+                    item["video_limit_reset_known"] = False
+                    item["video_scheduled_task"] = False
                 item["cookie_count"] = len(ck)
                 item["essential_ok"] = all(ck.get(n) for n in ESSENTIAL_COOKIES)
                 # 有效期是 hatch_vml 的实测 expires，还是按「2 天寿命」推算的
@@ -300,6 +311,40 @@ class Store:
                     a["note"] = note[:300]
                     a["checked_at"] = int(time.time())
             _write(self.cfg.accounts_file, self.accounts)
+
+    def record_video_limit(self, aid: str, kind: str, until_ts: int, *,
+                           reset_known: bool = False, scheduled_task: bool = False):
+        """Record a video-only generation limit on one account without disabling image/chat."""
+        if not aid:
+            return
+        with _LOCK:
+            changed = False
+            for a in self.accounts:
+                if a["id"] == aid:
+                    prev_until = int(a.get("video_limit_until") or 0)
+                    a["video_limit_kind"] = kind
+                    a["video_limit_until"] = max(prev_until, int(until_ts)) if not reset_known else int(until_ts)
+                    a["video_limit_reset_known"] = bool(reset_known)
+                    a["video_scheduled_task"] = bool(scheduled_task or a.get("video_scheduled_task"))
+                    changed = True
+            if changed:
+                _write(self.cfg.accounts_file, self.accounts)
+
+    def clear_video_limit(self, aid: str):
+        """Clear video limit metadata once a video task genuinely succeeds on this account."""
+        if not aid:
+            return
+        with _LOCK:
+            changed = False
+            for a in self.accounts:
+                if a["id"] == aid and (a.get("video_limit_kind") or a.get("video_limit_until")):
+                    a.pop("video_limit_kind", None)
+                    a.pop("video_limit_until", None)
+                    a.pop("video_limit_reset_known", None)
+                    a.pop("video_scheduled_task", None)
+                    changed = True
+            if changed:
+                _write(self.cfg.accounts_file, self.accounts)
 
     def get_account(self, aid: str) -> dict | None:
         with _LOCK:

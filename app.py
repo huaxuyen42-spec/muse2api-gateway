@@ -55,7 +55,8 @@ from config import CFG
 from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
                     REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
-                    MuseModelRefusalError, RefImageSafetyError, reference_kind)
+                    MuseModelRefusalError, MuseQuotaError, MuseVideoLimitError,
+                    RefImageSafetyError, reference_kind)
 from engine import MuseProxyError, MuseServiceBusyError, MuseSessionUnavailable
 from store import (
     EPHEMERAL_AUTH_COOKIES,
@@ -1748,20 +1749,12 @@ async def images_edits(request: Request, _=Depends(auth)):
 # ------------------------- 生视频（异步任务） -------------------------
 VIDEO_TASK_LOCK = threading.Lock()
 _REGION_RE = re.compile(r"国家|地区|country|region", re.I)
-_LIMIT_RE = re.compile(
-    r"\b(?:hết|đạt|chạm|vượt)\s+(?:(?:đến|mức|ngưỡng)\s+)?(?:giới hạn|hạn mức)\s+"
-    r"(?:tạo|sinh)\s+video\s+(?:trong\s+)?(?:24\s*giờ|hằng ngày|hàng ngày|mỗi ngày)\b"
-    r"|\bdaily (?:video (?:generation )?|budget )?(?:limit|quota)\s+(?:has been )?reached\b"
-    r"|\b(?:reached|hit|exceeded)\s+(?:(?:your|the)\s+)?daily (?:video (?:generation )?|budget )?(?:limit|quota)\b"
-    r"|\bvideo generation (?:failed due to|blocked by)\s+(?:the\s+)?daily (?:budget |video )?(?:limit|quota)\b"
-    r"|\b24[- ]hour video (?:generation )?(?:limit|quota) (?:has been )?reached\b"
-    r"|\bblocked video generation pending 24[- ]hour limit reset\b"
-    r"|(?:每日|每天|24\s*小时)(?:的)?(?:视频)?(?:生成)?(?:次数|额度|限额|上限).{0,12}(?:已达|已用完|耗尽|达到上限)"
-    r"|(?:视频|影片)(?:生成)?(?:次数|额度|限额).{0,12}(?:达到上限|已用完)", re.I)
 _VIDEO_RESET_RE = re.compile(
     r"(?:\bresets? at\s*:?\s*|\bđặt lại lúc\s*:?\s*|重置时间\s*[:：]?\s*)"
     r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))"
     r"(?![\w:+-])", re.I)
+WEEKLY_VIDEO_PROBE_SEC = 6 * 3600
+DAILY_VIDEO_COOLDOWN_SEC = 24 * 3600
 
 
 def video_limit_reset_at(text: str) -> str | None:
@@ -1780,21 +1773,29 @@ def video_error_code(exc: BaseException, sent: bool) -> str:
 
     Anything after the prompt may have reached Muse is never reported as NOT_SENT.
     """
-    text = str(exc)
+    text = normalize("NFC", str(exc))
     if isinstance(exc, MuseAuthError):
         return "AUTH"
     if not sent:
         return "PROXY" if isinstance(exc, MuseProxyError) else "NOT_SENT"
     if isinstance(exc, MuseServiceBusyError):
         return "SERVICE_BUSY"
+    if isinstance(exc, MuseVideoLimitError):
+        return "WEEKLY_VIDEO_LIMIT" if exc.limit_kind == "WEEKLY_VIDEO_LIMIT" else "LIMIT_REACHED"
+    if isinstance(exc, MuseQuotaError) or "账号额度不足" in text:
+        return "QUOTA_EXHAUSTED"
     if isinstance(exc, MuseModelRefusalError):
+        limit_kind, _ = MuseEngine.detect_video_limit_text(text)
+        if limit_kind == "WEEKLY_VIDEO_LIMIT":
+            return "WEEKLY_VIDEO_LIMIT"
+        if limit_kind == "LIMIT_REACHED":
+            return "LIMIT_REACHED"
         if _REGION_RE.search(text) or MuseEngine.video_region_vi_text(text):
             return "REFUSAL_REGION"
-        if _LIMIT_RE.search(normalize("NFC", text)):
-            return "LIMIT_REACHED"
         return "REFUSAL_POLICY"
-    if "账号额度不足" in text:
-        return "QUOTA_EXHAUSTED"
+    limit_kind, _ = MuseEngine.detect_video_limit_text(text)
+    if limit_kind in ("WEEKLY_VIDEO_LIMIT", "LIMIT_REACHED"):
+        return limit_kind
     if "等待生成超时" in text or "生成时限已到" in text:
         return "TIMEOUT"
     return "UNKNOWN_AFTER_SEND"
@@ -1852,10 +1853,16 @@ async def create_video(req: VideoRequest,
     def worker():
         timing = TaskTiming(store, tid)
         sent = [False]
+        used_acc = [req.account_id]
 
         def _on_acquired():
             timing.acquired()
             store.update_task(tid, progress=15)
+
+        def _on_account(aid, *_extra):
+            if aid:
+                used_acc[0] = aid
+            timing.account(aid, *_extra)
 
         def _on_send():
             sent[0] = True
@@ -1865,9 +1872,10 @@ async def create_video(req: VideoRequest,
                 store.update_task(tid, progress=p)
             res, acc_id = _run_generation(prompt, "video", timeout, account_id=req.account_id,
                                           on_progress=prog_cb, reference_images=ref_images,
-                                          on_acquired=_on_acquired, on_account=timing.account,
+                                          on_acquired=_on_acquired, on_account=_on_account,
                                           on_queue=timing.queued, on_error=timing.error,
                                           strict_account=strict, on_send=_on_send)
+            store.clear_video_limit(acc_id or used_acc[0])
             vurl = media_url(res["filename"])
             store.update_task(tid, status="completed", progress=100, account=acc_id,
                               **timing.finish(),
@@ -1878,10 +1886,28 @@ async def create_video(req: VideoRequest,
                                       "bytes": res["size"], "kind": res["kind"]})
         except Exception as exc:  # noqa: BLE001
             code = video_error_code(exc, sent[0])
-            reset_at = video_limit_reset_at(str(exc)) if code == "LIMIT_REACHED" else None
-            store.update_task(tid, status="failed", **timing.finish(), error=str(exc),
+            err_text = str(exc)
+            reset_at = video_limit_reset_at(err_text) if code in ("LIMIT_REACHED", "WEEKLY_VIDEO_LIMIT") else None
+            sched = (
+                bool(getattr(exc, "scheduled_task", False))
+                or MuseEngine.scheduled_task_detected(err_text)
+            ) if sent[0] else False
+            if code in ("LIMIT_REACHED", "WEEKLY_VIDEO_LIMIT") and used_acc[0]:
+                until_ts = None
+                if reset_at:
+                    try:
+                        until_ts = int(datetime.fromisoformat(reset_at.replace("Z", "+00:00")).timestamp())
+                    except ValueError:
+                        until_ts = None
+                fallback = WEEKLY_VIDEO_PROBE_SEC if code == "WEEKLY_VIDEO_LIMIT" else DAILY_VIDEO_COOLDOWN_SEC
+                store.record_video_limit(
+                    used_acc[0], code, until_ts or (int(time.time()) + fallback),
+                    reset_known=bool(until_ts), scheduled_task=sched,
+                )
+            store.update_task(tid, status="failed", **timing.finish(), error=err_text,
                               error_code=code,
                               **({"video_limit_reset_at": reset_at} if reset_at else {}),
+                              **({"scheduled_task": True} if sched else {}),
                               error_class=type(exc).__name__)
 
     threading.Thread(target=worker, daemon=True).start()
