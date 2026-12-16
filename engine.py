@@ -1153,8 +1153,16 @@ class MuseEngine:
         self._ensure_local().proxy_config = proxy
         self._apply_cookies(page, cookies, expires)
         page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
-        for navigation in range(2):
-            if self._wait_ws_ready(page, timeout=self.cfg.login_wait):
+        _raw_lw = getattr(self.cfg, "login_wait", None)
+        login_wait = 60.0 if _raw_lw is None else float(_raw_lw)
+        if login_wait > 20.0:
+            first_wait = min(45.0, login_wait * 0.5)
+            stage_waits = (first_wait, max(15.0, login_wait - first_wait))
+        else:
+            stage_waits = (login_wait, login_wait)
+        body = ""
+        for navigation, stage_timeout in enumerate(stage_waits):
+            if self._wait_ws_ready(page, timeout=stage_timeout):
                 self.current_acc_id = account_id
                 return page
             try:
@@ -1162,16 +1170,32 @@ class MuseEngine:
             except Exception:
                 body = ""
             state = getattr(self._ensure_local(), 'composer_state', 'unknown')
+            proxy_failed = bool(proxy and re.search(
+                r"err_(?:proxy|tunnel)|proxy authentication|代理认证失败", body, re.I))
+            signed_out = bool(re.search(
+                r"log in|sign in|create an account|登录|use another account", body))
+            if navigation == 0 and not proxy_failed and not signed_out:
+                # Retry navigation once before any prompt is sent (#84 + hydration reload).
+                if state == 'hydrating' or 'connection reset by peer' in body:
+                    log.warning("muse.ai 首轮导航 %.0fs 停留在 %s，正在刷新页面重试...", stage_timeout, state)
+                    try:
+                        page.send('Page.reload', {'ignoreCache': True})
+                    except Exception:
+                        pass
+                    continue
+                if login_wait > 20.0:
+                    log.warning("muse.ai 首轮导航 %.0fs 未就绪，正在重发 Page.navigate（剩余预算 %.0fs）...",
+                                stage_timeout, stage_waits[1])
+                    try:
+                        page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
+                    except Exception:
+                        pass
+                    continue
             try:
                 from composer_diagnostics import capture
                 capture(page, self.cfg.data_dir, cookies, account_id, state)
             except Exception:
                 log.warning('Composer timeout evidence unavailable; credentials omitted')
-            # Reload only before any prompt; never treat an unhydrated SSR composer as usable.
-            signed_out = re.search(r'log in|sign in|create an account|登录|use another account', body)
-            if navigation == 0 and not signed_out and (state == 'hydrating' or 'connection reset by peer' in body):
-                page.send('Page.reload', {'ignoreCache': True})
-                continue
             break
         self._close_page()
         if proxy and re.search(r"err_(?:proxy|tunnel)|proxy authentication|代理认证失败", body, re.I):
