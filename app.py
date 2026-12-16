@@ -2942,13 +2942,17 @@ def get_keepalive_status(_=Depends(auth)):
     return KEEPALIVE_STATE
 
 
-# ------------------------- 仓库实时更新检测、通知与一键在线升级 -------------------------
-REPO_SLUG = os.environ.get("MUSE2API_REPOSITORY", "czg86389-hub/muse2api")
+# ------------------------- 仓库实时更新检测、通知与安全托管门禁 -------------------------
+REPO_SLUG = os.environ.get("MUSE2API_REPOSITORY", "huaxuyen42-spec/muse2api-gateway")
 if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", REPO_SLUG):
     raise ValueError("Invalid MUSE2API_REPOSITORY")
 REPO_REF = os.environ.get("MUSE2API_REPO_REF", "main")
 REPO_URL = f"https://github.com/{REPO_SLUG}"
-MANAGED_DEPLOYMENT = os.environ.get("MUSE2API_MANAGED_DEPLOYMENT", "0") == "1"
+MANAGED_DEPLOYMENT = os.environ.get("MUSE2API_MANAGED_DEPLOYMENT", "1").strip() != "0"
+MANAGED_UPDATE_GUIDANCE = (
+    "FlowKit 托管部署已禁用在线覆盖升级/推送（保护本地定制补丁）。"
+    "请在无运行任务时停止 Muse Gateway，在网关目录执行 `git pull --ff-only` 后从 FlowKit 重新启动（.env 与 data/ 保留不变）。"
+)
 TRACKED_REPO_PATHS = [
     "app.py", "engine.py", "store.py", "cdp.py", "config.py", "proxy.py",
     "generation_timing.py", "thumbnails.py", "GENERATION_QUEUE.md", "VERSION_REPORTING.md",
@@ -3006,16 +3010,13 @@ def _git(args: list[str], timeout: int = 30):
 
 
 def _ensure_git_repo(token: str = ""):
-    """确保 BASE_DIR 已初始化为绑定 czg86389-hub/muse2api 的 Git 仓库。"""
+    """Initialize a Git repo only when .git is absent; never overwrite an existing origin remote or user config."""
     git_dir = os.path.join(BASE_DIR, ".git")
+    if os.path.exists(git_dir):
+        return
     remote_url = f"https://x-access-token:{token}@github.com/{REPO_SLUG}.git" if token else f"{REPO_URL}.git"
-    if not os.path.isdir(git_dir):
-        _git(["init", "-b", "main"])
-        _git(["remote", "add", "origin", remote_url])
-    else:
-        _git(["remote", "set-url", "origin", remote_url])
-    _git(["config", "user.name", "czg86389-hub"])
-    _git(["config", "user.email", "czg86389-hub@users.noreply.github.com"])
+    _git(["init", "-b", "main"])
+    _git(["remote", "add", "origin", remote_url])
 
 
 def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict:
@@ -3092,9 +3093,9 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
 
 
 def _upgrade_from_github_sync() -> dict:
-    """Explicit upgrades pin one verified remote commit and preserve deployment data."""
+    """Explicit upgrades pin one verified remote commit and never force-overwrite local fork commits."""
     if MANAGED_DEPLOYMENT:
-        raise HTTPException(409, "此实例通过镜像部署，请从配置的仓库分支构建并更新容器")
+        raise HTTPException(409, MANAGED_UPDATE_GUIDANCE)
     if GEN_LOCK.locked() or any(t.get("status") in ("queued", "processing") for t in store.tasks.values()):
         raise HTTPException(409, "仍有任务排队或运行，请等待任务完成后更新")
     import requests
@@ -3102,18 +3103,19 @@ def _upgrade_from_github_sync() -> dict:
     target = _check_update_sync(force=True, _auto_upgrade=False).get("remote_commit", "")
     if not re.fullmatch(r"[0-9a-f]{40}", target):
         raise HTTPException(502, "无法确认远端目标提交，未执行更新")
+    has_git = os.path.exists(os.path.join(BASE_DIR, ".git"))
     upgraded_via = ""
-    try:
-        _ensure_git_repo(_read_env_key("GITHUB_TOKEN"))
+    if has_git:
+        dirty = _git(["status", "--porcelain", "--", *TRACKED_REPO_PATHS])
+        if dirty.returncode != 0 or dirty.stdout.strip():
+            raise HTTPException(409, "检测到本地未提交改动，拒绝自动覆盖；请在网关目录手动执行 git 状态检查与更新")
         for command in (["fetch", "origin", REPO_REF],
-                        ["checkout", "-f", target, "--", "."],
-                        ["reset", "--mixed", target]):
+                        ["merge", "--ff-only", target]):
             result = _git(command, timeout=45)
-            result.check_returncode()
+            if result.returncode != 0:
+                raise HTTPException(409, "本地分支包含定制提交，无法快进合并（--ff-only）；已中止以避免覆盖 FlowKit 补丁")
         upgraded_via = "git"
-    except Exception as exc:
-        log.warning("Git 更新未完成，尝试固定提交归档 (%s)", type(exc).__name__)
-    if not upgraded_via:
+    else:
         response = requests.get(f"https://codeload.github.com/{REPO_SLUG}/tar.gz/{target}", timeout=60)
         if response.status_code != 200:
             raise HTTPException(502, f"下载更新包失败 (HTTP {response.status_code})")
@@ -3172,7 +3174,9 @@ async def admin_upgrade_now(payload: dict = Body(default={}), _=Depends(auth)):
 
 @app.post("/admin/repo/push")
 async def admin_repo_push(payload: dict = Body(default={}), _=Depends(auth)):
-    """维护者专用：将当前节点核心代码推送到 GitHub 仓库（自动过滤 .env 与 data 目录）。"""
+    """维护者专用：将当前节点核心代码推送到 GitHub 仓库（托管部署默认禁用）。"""
+    if MANAGED_DEPLOYMENT:
+        raise HTTPException(409, MANAGED_UPDATE_GUIDANCE)
     msg = (payload.get("message") or "").strip() or f"chore: sync update ({time.strftime('%Y-%m-%d %H:%M:%S')})"
     new_token = (payload.get("github_token") or "").strip()
     if new_token:
