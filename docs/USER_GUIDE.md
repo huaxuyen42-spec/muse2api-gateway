@@ -48,16 +48,37 @@ curl.exe -s http://127.0.0.1:18610/healthz
 
 1. Mở `http://127.0.0.1:18610/admin` trong trình duyệt.
 2. Nhập giá trị `MUSE2API_KEY` từ file `.env` cục bộ.
-3. Lấy cookie đăng nhập từ tài khoản Muse của chính bạn bằng một trong hai cách:
+3. Nhập tài khoản Muse của chính bạn bằng một trong ba cách:
+   - **Trợ lý nhập tài khoản hàng loạt ngay trên `/admin` (khuyến nghị, không cần Extension hay copy cookie tay):** xem chi tiết tại mục **3.1** bên dưới.
    - **Dùng Chrome Extension của Gateway:** tải file zip tại `http://127.0.0.1:18610/admin/extension`, giải nén, mở `chrome://extensions` -> bật Developer mode -> **Load unpacked** -> đăng nhập `muse.ai` và nhập cookie vào Gateway.
    - **Dùng script hỗ trợ:** chạy `.\.venv\Scripts\python.exe tools\get_muse_cookie.py` và làm theo hướng dẫn trên màn hình.
 4. Trên trang `/admin`, dùng nút kiểm tra tài khoản (gọi `POST /admin/accounts/{id}/test`) để xác nhận phiên hợp lệ và đọc quota tuần.
 
 > **Ngôn ngữ giao diện `muse.ai`:** Không bắt buộc chuyển tài khoản Muse sang tiếng Anh. Muse Gateway hỗ trợ trực tiếp giao diện **tiếng Việt**, **tiếng Anh** và **tiếng Trung** cho đọc quota, đính kèm ảnh tham chiếu, gửi prompt và tải ảnh/video kết quả.
 
-### 3.1. Cơ chế tự gia hạn phiên One-Tap (30/90 ngày) và giới hạn thực tế
+### 3.1. Nhập tài khoản hàng loạt bằng Trợ lý Chrome cách ly (`/admin`)
 
-- **Điều kiện kích hoạt:** Khi nhập cookie từ trình duyệt đã lưu đăng nhập `muse.ai` (qua Extension của Gateway hoặc `tools\get_muse_cookie.py`) có kèm cookie `__Host-hatch_one_tap` còn hạn (hiển thị nhãn `免密✓` / `OT✓` tại cột thời hạn trên `/admin`).
+1. Tại tab **Tài khoản** trên `http://127.0.0.1:18610/admin`, vào khung **Trợ lý nhập tài khoản hàng loạt**.
+2. Dán danh sách hoặc bấm **Tải file .TXT** theo định dạng mỗi dòng 1 tài khoản:
+   ```text
+   mail|pass|2fa|link
+   ```
+   *(Hỗ trợ cả dòng chỉ có `mail` hoặc `mail|pass`; dòng trống và dòng bắt đầu bằng `#` được bỏ qua.)*
+3. Bấm **Bắt đầu nhập**:
+   - Hệ thống tự phát hiện và bỏ qua tài khoản trùng (trùng trong pool hiện có hoặc trùng trong danh sách nhập).
+   - Nếu danh sách có đường dẫn hộp thư (`http://` / `https://`), trình duyệt sẽ hỏi xác nhận trước khi mở sẵn tab thứ 2 tới hộp thư tương ứng.
+   - Gateway mở tuần tự từng cửa sổ Chrome với profile tạm cách ly hoàn toàn (không ảnh hưởng trình duyệt hằng ngày), tự điền sẵn email vào ô đăng nhập `muse.ai` (không tự bấm Continue, không tự lấy OTP hay vượt xác thực).
+   - Bạn tự lấy và nhập OTP / hoàn tất đăng nhập thủ công. Ngay khi thấy phiên đăng nhập hợp lệ, Gateway tự nhập phiên vào pool, kiểm tra trạng thái **One-Tap**, tự đóng cửa sổ Chrome, xóa profile tạm và chuyển sang tài khoản kế tiếp.
+4. Điều khiển trong quá trình nhập:
+   - **Tạm dừng / Tiếp tục:** dừng giữa chừng và mở lại đúng tài khoản đang chờ.
+   - **Bỏ qua / Thử lại:** bỏ qua tài khoản hiện tại hoặc chạy lại các dòng lỗi.
+   - **Xóa danh sách:** chỉ xóa bảng tiến độ phiên nhập hiện tại, **không xóa** các tài khoản đã có trong pool.
+
+> **An toàn thông tin đăng nhập:** Các trường `pass` và `2fa` chỉ giữ tạm trong RAM của tab trình duyệt để hỗ trợ nút copy nhanh (tự xóa ngay khi xong từng tài khoản hoặc khi đóng/F5 tab), **không gửi lên server, không lưu đĩa và không ghi log**. Đường dẫn hộp thư chỉ mở tab nền qua CDP sau khi bạn xác nhận, không đưa lên dòng lệnh hệ thống và không ghi log.
+
+### 3.2. Cơ chế tự gia hạn phiên One-Tap (30/90 ngày) và giới hạn thực tế
+
+- **Điều kiện kích hoạt:** Khi nhập cookie từ trình duyệt đã lưu đăng nhập `muse.ai` (qua Trợ lý nhập hàng loạt trên `/admin`, Extension của Gateway hoặc `tools\get_muse_cookie.py`) có kèm cookie `__Host-hatch_one_tap` còn hạn (hiển thị nhãn `免密✓` / `OT✓` tại cột thời hạn trên `/admin`).
 - **Cách hoạt động:** Ngoài chu kỳ gia hạn thuê bao VM 48 giờ (`hatch_vml`), tiến trình bảo trì nền 15 phút của Gateway sẽ chủ động gọi giao thức One-Tap gốc khi `hatch_sess` / thiết bị còn dưới 15 ngày hoặc `__Host-hatch_one_tap` còn dưới 30 ngày (đồng thời thử phục hồi đúng 1 lần khi `/api/session` trả `HTTP 401`) để nhận lại `hatch_sess` mới (~30 ngày) và `__Host-hatch_one_tap` mới (~90 ngày) qua đúng proxy riêng của từng tài khoản. Nếu gia hạn thất bại, cookie hợp lệ hiện có vẫn được giữ nguyên và hệ thống không lặp lại liên tục.
 - **Không có hiệu lực vĩnh viễn — khi nào vẫn cần đăng nhập thủ công:** Cookie **không** tồn tại vĩnh viễn. Bạn vẫn phải mở `muse.ai` đăng nhập lại và nhập lại cookie mới vào `/admin` trong các trường hợp sau:
   1. Cookie nhập ban đầu không chứa `__Host-hatch_one_tap`.

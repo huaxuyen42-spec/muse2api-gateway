@@ -347,6 +347,70 @@
       </form>
     </div>
 
+    <div class="card" id="importHelperCard" style="border-color:rgba(124,92,255,.45)">
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:8px">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <h3 style="margin:0">Trợ lý nhập tài khoản hàng loạt <span class="tag">Chrome cách ly · Tuần tự · Không cần Extension</span></h3>
+          <span class="badge mute" id="ihStateBadge">Sẵn sàng</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <input type="file" id="ihFile" accept=".txt,text/plain" style="display:none" onchange="ihLoadFile(this)">
+          <button class="ghost mini" type="button" onclick="$('ihFile').click()">📄 Tải file .TXT</button>
+          <label style="margin:0;display:inline-flex;align-items:center;gap:6px;font-size:12px">
+            Timeout (s)
+            <input type="number" id="ihTimeout" min="30" max="1800" value="300" style="width:76px;padding:4px 8px">
+          </label>
+        </div>
+      </div>
+      <div class="hint">
+        Dán danh sách hoặc tải file <code>.txt</code> định dạng <code>mail|pass|2fa|link</code> (mỗi dòng 1 tài khoản; có thể chỉ nhập <code>mail</code> hoặc <code>mail|pass</code>).
+        Hệ thống tự bỏ qua tài khoản trùng, mở từng cửa sổ Chrome với profile cách ly để bạn đăng nhập <b>muse.ai</b> thủ công, tự nhận phiên + kiểm tra <b>One-Tap</b>, đóng Chrome và chuyển sang tài khoản kế tiếp.
+        <br><b>An toàn:</b> <code>pass / 2fa / link</code> chỉ giữ tạm trong bộ nhớ tab trình duyệt để hỗ trợ copy nhanh — <b>không gửi lên server, không ghi log, không tự lấy OTP hay vượt xác thực</b>.
+      </div>
+      <textarea id="ihInput" rows="4" placeholder="acc01@example.com|pass|2fa|link&#10;acc02@example.com|pass|2fa|link"></textarea>
+      <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <button class="primary-lg" id="ihBtnStart" type="button" onclick="ihStart()">▶ Bắt đầu nhập</button>
+        <button class="secondary" id="ihBtnPause" type="button" onclick="ihAction('pause')" style="display:none">⏸ Tạm dừng</button>
+        <button class="primary-lg" id="ihBtnResume" type="button" onclick="ihAction('resume')" style="display:none">▶ Tiếp tục</button>
+        <button class="ghost" id="ihBtnSkip" type="button" onclick="ihAction('skip')" style="display:none">⏭ Bỏ qua hiện tại</button>
+        <button class="ghost" id="ihBtnRetryAll" type="button" onclick="ihAction('retry')" style="display:none">↻ Thử lại mục lỗi</button>
+        <button class="ghost" id="ihBtnClear" type="button" onclick="ihClear()">🗑 Xóa danh sách</button>
+      </div>
+
+      <div id="ihProgressBox" style="display:none;margin-top:14px">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:12px;margin-bottom:6px">
+          <div id="ihSummary" class="mono"></div>
+          <div id="ihPercent" class="mono" style="color:var(--muted)">0%</div>
+        </div>
+        <div style="height:8px;background:rgba(255,255,255,.08);border-radius:999px;overflow:hidden;margin-bottom:12px">
+          <div id="ihProgressBar" style="height:100%;width:0%;background:linear-gradient(90deg,var(--accent,#7c5cff),#34d399);transition:width .25s ease"></div>
+        </div>
+
+        <div id="ihCurrentBox" style="display:none;padding:10px 12px;border:1px solid rgba(124,92,255,.45);border-radius:10px;background:rgba(124,92,255,.08);margin-bottom:12px">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+            <div>
+              <div style="font-size:12px;color:var(--muted)">Đang chờ đăng nhập thủ công trên Chrome cách ly:</div>
+              <div style="font-size:15px;font-weight:700;margin-top:2px" id="ihCurrentEmail" class="mono"></div>
+              <div style="font-size:12px;color:var(--muted);margin-top:2px" id="ihCurrentMsg"></div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap" id="ihCurrentActions"></div>
+          </div>
+        </div>
+
+        <div class="tblwrap"><table>
+          <thead><tr>
+            <th style="width:44px">#</th>
+            <th>Email</th>
+            <th>Trạng thái</th>
+            <th>One-Tap</th>
+            <th>Ghi chú</th>
+            <th style="min-width:120px">Thao tác</th>
+          </tr></thead>
+          <tbody id="ihBody"></tbody>
+        </table></div>
+      </div>
+    </div>
+
     <div class="card">
       <h3>添加账号 <span class="tag">支持批量</span></h3>
       <div class="hint" data-i18n="add-account-hint">
@@ -2492,7 +2556,249 @@ async function loadStatus(){
   }
 }
 
-function refreshAll(){ loadStatus(); loadPool(); loadApikey(); loadRepoStatus(false); }
+/* ================= Trợ lý nhập tài khoản hàng loạt ================= */
+const _ihLocalCreds = new Map();
+let _ihPollTimer = null;
+let _ihLastImportedCount = 0;
+
+function ihSafeUrl(raw){
+  const s = String(raw || '').trim();
+  if (!/^https?:\/\/\S+$/i.test(s)) return '';
+  try{
+    const u = new URL(s);
+    return (u.protocol === 'http:' || u.protocol === 'https:') ? u.href : '';
+  }catch(_){ return ''; }
+}
+
+function ihParseLocal(raw){
+  const entries = [];
+  const lines = String(raw || '').replace(/^\uFEFF/, '').split(/\r?\n/);
+  for (const rawLine of lines){
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const parts = line.split('|');
+    const email = (parts[0] || '').trim();
+    let link = '';
+    if (parts.length >= 4) link = ihSafeUrl(parts.slice(3).join('|'));
+    else if (parts.length >= 2) link = ihSafeUrl(parts[parts.length - 1]);
+    entries.push({ email, link });
+    const norm = email.toLowerCase();
+    if (norm && norm.includes('@') && !_ihLocalCreds.has(norm)){
+      _ihLocalCreds.set(norm, {
+        pass: (parts[1] || '').trim(),
+        twofa: (parts[2] || '').trim(),
+        link: link || (parts.slice(3).join('|') || '').trim(),
+      });
+    }
+  }
+  return entries;
+}
+
+function ihLoadFile(input){
+  const file = input && input.files && input.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    $('ihInput').value = String(reader.result || '');
+    const count = String(reader.result || '').split(/\r?\n/).map(s => s.trim()).filter(s => s && !s.startsWith('#')).length;
+    toast(`Đã tải ${count} dòng từ ${file.name}`, 'ok');
+    input.value = '';
+  };
+  reader.onerror = () => toast('Không đọc được file TXT', 'bad');
+  reader.readAsText(file, 'utf-8');
+}
+
+async function ihCopyField(normEmail, field, label){
+  let val = '';
+  if (field === 'email') val = normEmail;
+  else val = (_ihLocalCreds.get(normEmail) || {})[field] || '';
+  if (!val) return toast(`Không có ${label} trong danh sách nhập`, 'warn');
+  try{
+    await navigator.clipboard.writeText(val);
+    toast(`Đã copy ${label}`, 'ok');
+  }catch(_){
+    const ta = document.createElement('textarea');
+    ta.value = val; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try{ document.execCommand('copy'); toast(`Đã copy ${label}`, 'ok'); }
+    catch(e){ toast('Không copy được: ' + e.message, 'bad'); }
+    finally{ document.body.removeChild(ta); }
+  }
+}
+
+function ihStatusBadge(status){
+  switch (status){
+    case 'imported': return '<span class="badge ok">✓ Đã nhập</span>';
+    case 'active': return '<span class="badge info">● Đang mở Chrome</span>';
+    case 'importing': return '<span class="badge info">⏳ Đang lưu phiên</span>';
+    case 'skipped_duplicate': return '<span class="badge mute">Trùng · Bỏ qua</span>';
+    case 'skipped': return '<span class="badge mute">Đã bỏ qua</span>';
+    case 'failed': return '<span class="badge bad">✗ Lỗi</span>';
+    case 'invalid': return '<span class="badge warn">Sai định dạng</span>';
+    default: return '<span class="badge mute">Chờ</span>';
+  }
+}
+
+function ihOneTapBadge(item){
+  if (item.status !== 'imported') return '<span style="color:var(--muted)">—</span>';
+  return item.one_tap_ready
+    ? '<span class="badge ok">One-Tap OK</span>'
+    : '<span class="badge warn" title="Phiên đã nhập nhưng chưa thấy cookie __Host-hatch_one_tap">Chưa có</span>';
+}
+
+function ihRender(d){
+  if (!d || !Array.isArray(d.items) || !d.counts) return;
+  const c = d.counts;
+  const total = c.total || 0;
+  const done = d.done || 0;
+  const pct = total ? Math.round((done / total) * 100) : 0;
+
+  // Wipe local memory credentials for any finished item immediately.
+  for (const it of d.items){
+    if (['imported', 'skipped_duplicate', 'skipped', 'invalid'].includes(it.status)){
+      _ihLocalCreds.delete((it.email || '').trim().toLowerCase());
+    }
+  }
+
+  const stMap = {
+    idle: ['mute', 'Sẵn sàng'],
+    running: ['info', 'Đang chạy tuần tự'],
+    paused: ['warn', 'Đang tạm dừng'],
+    completed: ['ok', 'Hoàn tất'],
+  };
+  const [stCls, stTxt] = stMap[d.state] || ['mute', d.state || 'Sẵn sàng'];
+  const badge = $('ihStateBadge');
+  if (badge){ badge.className = 'badge ' + stCls; badge.textContent = stTxt; }
+
+  $('ihBtnStart').style.display = (d.state === 'running' || d.state === 'paused') ? 'none' : '';
+  $('ihBtnPause').style.display = (d.state === 'running') ? '' : 'none';
+  $('ihBtnResume').style.display = (d.state === 'paused') ? '' : 'none';
+  $('ihBtnSkip').style.display = (d.state === 'running' && d.current) ? '' : 'none';
+  $('ihBtnRetryAll').style.display = (c.failed > 0 && d.state !== 'running') ? '' : 'none';
+
+  const box = $('ihProgressBox');
+  if (!total){
+    box.style.display = 'none';
+    _ihLastImportedCount = 0;
+    ihSetPolling(false);
+    return;
+  }
+  box.style.display = '';
+  $('ihSummary').textContent = `Tiến độ: ${done}/${total} · Thành công: ${c.imported} · Trùng: ${c.skipped_duplicate} · Bỏ qua: ${c.skipped} · Lỗi: ${c.failed + c.invalid} · Chờ: ${c.pending}`;
+  $('ihPercent').textContent = `${pct}%`;
+  $('ihProgressBar').style.width = `${pct}%`;
+
+  const curBox = $('ihCurrentBox');
+  if (d.current && (d.state === 'running' || d.state === 'paused')){
+    const norm = (d.current.email || '').trim().toLowerCase();
+    const creds = _ihLocalCreds.get(norm) || {};
+    curBox.style.display = '';
+    $('ihCurrentEmail').textContent = `#${d.current.index + 1} · ${d.current.email}`;
+    $('ihCurrentMsg').textContent = d.current.message || '';
+    const btns = [
+      `<button class="ghost mini" type="button" onclick="ihCopyField('${esc(norm)}','email','Email')">📋 Copy Email</button>`,
+    ];
+    if (creds.pass) btns.push(`<button class="ghost mini" type="button" onclick="ihCopyField('${esc(norm)}','pass','Mật khẩu')">🔑 Copy Pass</button>`);
+    if (creds.twofa) btns.push(`<button class="ghost mini" type="button" onclick="ihCopyField('${esc(norm)}','twofa','2FA')">🔐 Copy 2FA</button>`);
+    if (creds.link) btns.push(`<button class="ghost mini" type="button" onclick="ihCopyField('${esc(norm)}','link','Link')">🔗 Copy Link</button>`);
+    btns.push(`<button class="ghost mini" type="button" onclick="ihAction('skip', ${d.current.index})">⏭ Bỏ qua</button>`);
+    $('ihCurrentActions').innerHTML = btns.join('');
+  } else {
+    curBox.style.display = 'none';
+  }
+
+  $('ihBody').innerHTML = d.items.map(it => {
+    const acts = [];
+    if (it.status === 'failed' || it.status === 'skipped'){
+      acts.push(`<button class="ghost mini" type="button" onclick="ihAction('retry', ${it.index})">Thử lại</button>`);
+    }
+    if (it.status === 'pending' || it.status === 'active'){
+      acts.push(`<button class="ghost mini" type="button" onclick="ihAction('skip', ${it.index})">Bỏ qua</button>`);
+    }
+    return `<tr>
+      <td class="mono">${it.index + 1}</td>
+      <td class="mono"><b>${esc(it.email)}</b>${it.account_id ? `<div style="font-size:10px;color:var(--muted)">ID: ${esc(it.account_id)}</div>` : ''}</td>
+      <td>${ihStatusBadge(it.status)}</td>
+      <td>${ihOneTapBadge(it)}</td>
+      <td class="mono ellip" title="${esc(it.message || '')}">${esc(it.message || '—')}</td>
+      <td><div class="acts">${acts.join('') || '<span style="color:var(--muted)">—</span>'}</div></td>
+    </tr>`;
+  }).join('');
+
+  if (c.imported > _ihLastImportedCount){
+    _ihLastImportedCount = c.imported;
+    loadPool();
+  }
+  ihSetPolling(d.state === 'running');
+}
+
+function ihSetPolling(active){
+  if (active && !_ihPollTimer){
+    _ihPollTimer = setInterval(loadImportHelper, 1500);
+  } else if (!active && _ihPollTimer){
+    clearInterval(_ihPollTimer);
+    _ihPollTimer = null;
+  }
+}
+
+async function loadImportHelper(){
+  try{
+    const d = await api('/admin/import-helper/status');
+    ihRender(d);
+  }catch(_){ /* silent on initial unauthenticated load */ }
+}
+
+async function ihStart(){
+  const raw = ($('ihInput').value || '').trim();
+  if (!raw) return toast('Hãy dán danh sách tài khoản hoặc tải file .TXT trước', 'warn');
+  _ihLocalCreds.clear();
+  const parsed = ihParseLocal(raw);
+  if (!parsed.length) return toast('Không tìm thấy dòng tài khoản nào', 'warn');
+  const timeout = Math.max(30, Math.min(1800, Number($('ihTimeout').value) || 300));
+  const withLinks = parsed.filter(x => x.link);
+  let allowMailbox = false;
+  if (withLinks.length){
+    const hosts = [...new Set(withLinks.map(x => { try{ return new URL(x.link).host; }catch(_){ return ''; } }).filter(Boolean))].slice(0, 4).join(', ');
+    allowMailbox = confirm(
+      `Xác nhận mở sẵn tab thứ 2 tới hộp thư bạn đã cung cấp (${withLinks.length} tài khoản${hosts ? ` · tên miền: ${hosts}` : ''})?\n\n` +
+      `• OK: Mở tab muse.ai (tự điền email) + tab hộp thư để bạn tự lấy OTP\n` +
+      `• Cancel: Chỉ mở tab muse.ai (tự điền email)`
+    );
+  }
+  try{
+    // Pass & 2FA stay strictly in browser RAM; only email (+ user-confirmed mailbox URL) goes to backend.
+    const entries = parsed.map(x => ({ email: x.email, mailbox_url: allowMailbox ? x.link : '' }));
+    const d = await api('/admin/import-helper/start', {
+      method: 'POST',
+      body: JSON.stringify({ entries, timeout }),
+    });
+    _ihLastImportedCount = d.counts?.imported || 0;
+    $('ihInput').value = '';
+    ihRender(d);
+    if (d.state === 'completed') toast('Đã xử lý xong (tất cả đều trùng hoặc không hợp lệ)', 'warn');
+    else toast(allowMailbox ? 'Đã bắt đầu mở Chrome cách ly (tự điền email + tab hộp thư)' : 'Đã bắt đầu mở Chrome cách ly (tự điền email)', 'ok');
+  }catch(e){ toast('Không thể bắt đầu: ' + e.message, 'bad'); }
+}
+
+async function ihAction(action, index){
+  try{
+    const body = (index !== undefined && index !== null) ? JSON.stringify({ index }) : '{}';
+    const d = await api(`/admin/import-helper/${action}`, { method: 'POST', body });
+    ihRender(d);
+  }catch(e){ toast('Thao tác thất bại: ' + e.message, 'bad'); }
+}
+
+async function ihClear(){
+  try{
+    _ihLocalCreds.clear();
+    $('ihInput').value = '';
+    const d = await api('/admin/import-helper/clear', { method: 'POST', body: '{}' });
+    ihRender(d);
+    toast('Đã xóa danh sách phiên nhập', 'ok');
+  }catch(e){ toast('Xóa thất bại: ' + e.message, 'bad'); }
+}
+
+function refreshAll(){ loadStatus(); loadPool(); loadApikey(); loadRepoStatus(false); loadImportHelper(); }
 
 refreshAll();
 setInterval(() => {

@@ -150,6 +150,8 @@ app.add_middleware(CORSMiddleware,
 store = Store(CFG)
 engine = MuseEngine(CFG)
 engine.proxy_resolver = lambda aid: (store.get_account(aid) or {}).get("proxy")
+from import_helper import ImportHelperManager  # noqa: E402
+IMPORT_HELPER = ImportHelperManager(store, CFG)
 
 
 class ConcurrencyLock:
@@ -2359,6 +2361,69 @@ def add_account(req: AccountRequest, _=Depends(auth)):
                         if missing else "")}
 
 
+class ImportHelperEntry(BaseModel):
+    email: str
+    mailbox_url: str = ""
+
+
+class ImportHelperStartRequest(BaseModel):
+    text: str = ""
+    items: list[str] = Field(default_factory=list)
+    entries: list[ImportHelperEntry] = Field(default_factory=list)
+    open_mailbox: bool = False
+    timeout: int = Field(default=300, ge=30, le=1800)
+
+
+class ImportHelperIndexRequest(BaseModel):
+    index: int | None = None
+
+
+@app.get("/admin/import-helper/status")
+def import_helper_status(_=Depends(auth)):
+    return IMPORT_HELPER.status()
+
+
+@app.post("/admin/import-helper/start")
+def import_helper_start(req: ImportHelperStartRequest, _=Depends(auth)):
+    try:
+        return IMPORT_HELPER.start(
+            text=req.text,
+            items=req.items,
+            entries=[e.model_dump() for e in req.entries] if req.entries else None,
+            open_mailbox=req.open_mailbox,
+            timeout=req.timeout,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
+@app.post("/admin/import-helper/pause")
+def import_helper_pause(_=Depends(auth)):
+    return IMPORT_HELPER.pause()
+
+
+@app.post("/admin/import-helper/resume")
+def import_helper_resume(_=Depends(auth)):
+    return IMPORT_HELPER.resume()
+
+
+@app.post("/admin/import-helper/skip")
+def import_helper_skip(req: ImportHelperIndexRequest | None = None, _=Depends(auth)):
+    return IMPORT_HELPER.skip(req.index if req else None)
+
+
+@app.post("/admin/import-helper/retry")
+def import_helper_retry(req: ImportHelperIndexRequest | None = None, _=Depends(auth)):
+    return IMPORT_HELPER.retry(req.index if req else None)
+
+
+@app.post("/admin/import-helper/clear")
+def import_helper_clear(_=Depends(auth)):
+    return IMPORT_HELPER.clear()
+
+
 # One short-lived receipt per account; credentials are represented only by a hash.
 _PROXY_TEST_RECEIPTS: dict[str, dict] = {}
 _PROXY_TEST_RECEIPT_TTL = 300
@@ -3282,4 +3347,5 @@ async def _startup():
 
 @app.on_event("shutdown")
 def _shutdown():
+    IMPORT_HELPER.shutdown()
     engine.stop()
