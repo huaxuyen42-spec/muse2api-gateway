@@ -1870,6 +1870,7 @@ async def create_video(req: VideoRequest,
             sent[0] = True
             store.update_task(tid, sent=True)
         try:
+            engine._ensure_local().task_id = tid
             def prog_cb(p):
                 store.update_task(tid, progress=p)
             res, acc_id = _run_generation(prompt, "video", timeout, account_id=req.account_id,
@@ -1911,6 +1912,8 @@ async def create_video(req: VideoRequest,
                               **({"video_limit_reset_at": reset_at} if reset_at else {}),
                               **({"scheduled_task": True} if sched else {}),
                               error_class=type(exc).__name__)
+        finally:
+            engine._ensure_local().task_id = None
 
     threading.Thread(target=worker, daemon=True).start()
     return _video_task_response(store.get_task(tid))

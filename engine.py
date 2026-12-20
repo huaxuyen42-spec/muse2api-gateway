@@ -1749,10 +1749,18 @@ class MuseEngine:
         except Exception:  # noqa: BLE001
             pass
 
+    # Notifications must be outside chat bubbles and the user composer.
+    _LIMIT_ALERTS_JS = """(function(){
+        return [...document.querySelectorAll('[role="alert"],[role="status"],[data-sonner-toast],[class*="toast" i],[class*="banner" i]')]
+            .filter(n => n.getClientRects().length && !n.closest('div[class*="hatch-chat-groupable-bubble"],textarea,[contenteditable="true"]')
+                && !n.querySelector('div[class*="hatch-chat-groupable-bubble"],textarea,[contenteditable="true"]'))
+            .map(n => (n.innerText||'').trim()).filter(Boolean).join(' ').slice(0,4000);
+    })()"""
+
     def _wait_attachment(self, baseline_src: str, timeout: int, expect: str,
                          on_progress=None, base_agent_cnt: int = 0,
                          base_att_cnt: int = 0, stop_event=None, baseline_sources=None,
-                         one_send=False) -> dict | None:
+                         one_send=False, baseline_banner="") -> dict | None:
         baseline_sources = set(baseline_sources or ()) | {baseline_src}
         deadline = time.time() + timeout
         t_start = time.time()
@@ -1760,6 +1768,8 @@ class MuseEngine:
         last_txt, txt_stable = "", 0
         refusal_last, refusal_stable = "", 0
         limit_last, limit_stable = "", 0
+        latched_banner = ("", "")
+        old_banner = self.detect_system_video_limit_banner(baseline_banner)[1] if expect == "video" else ""
         seen_stop = False
         previous_state = None
         last_activity = t_start
@@ -1833,14 +1843,17 @@ class MuseEngine:
                     var hasStop = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
                         || document.querySelector('button[aria-label*="Stop" i]')
                         || document.querySelector('button[aria-label*="停止"]'));
-                    var tail = document.body ? (document.body.innerText||'').slice(-1200) : '';
-                    return JSON.stringify({cnt: bs.length, txt: lastTxt, stop: hasStop, tail: tail,
+                    var fullTxt = document.body ? (document.body.innerText||'') : '';
+                    var tail = fullTxt.slice(-1200);
+                    var banner = (""" + self._LIMIT_ALERTS_JS + """);
+                    return JSON.stringify({cnt: bs.length, txt: lastTxt, stop: hasStop, tail: tail, banner: banner,
                         path: location.pathname || '', href: location.href || ''});
                 })()""")
                 st = json.loads(st_raw) if st_raw else {}
             except Exception:
                 st = {}
             tail = st.get("tail") or ""
+            banner = st.get("banner") or ""
             cur_cnt = int(st.get("cnt") or 0)
             cur_txt = st.get("txt") or ""
             has_stop = bool(st.get("stop"))
@@ -1875,22 +1888,25 @@ class MuseEngine:
 
             if expect == "video":
                 # System banner (e.g. "Muse: You’ve reached your weekly video generation limit. Upgrade now...")
-                # may render outside agent bubbles or inside the new agent bubble. Check current reply first,
-                # then unambiguous system banner in page tail so we fast-fail (~4s) instead of stalling 600s.
+                # may render outside agent bubbles, above a long (>1200-char) prompt/reply, or as an auto-dismissing
+                # toast while `has_stop` is briefly true. Latch any system banner observed during this turn so it
+                # can never be truncated out of `tail` or misclassified as REFUSAL_POLICY.
+                if banner:
+                    sys_kind, sys_msg = self.detect_system_video_limit_banner(banner)
+                    if sys_kind and sys_msg != old_banner:
+                        latched_banner = (sys_kind, sys_msg)
                 limit_probe = cur_txt if cur_cnt > base_agent_cnt else ""
                 limit_kind, limit_msg = self.detect_video_limit_text(limit_probe)
-                if not limit_kind and tail:
-                    sys_kind, sys_msg = self.detect_system_video_limit_banner(tail)
-                    if sys_kind:
-                        limit_kind, limit_msg = sys_kind, sys_msg
+                if not limit_kind and latched_banner[0]:
+                    limit_kind, limit_msg = latched_banner
                 if limit_kind and not has_stop and len(atts) <= base_att_cnt:
-                    sig_lim = f"{limit_kind}:{limit_msg}"
+                    sig_lim = limit_kind
                     if sig_lim == limit_last:
                         limit_stable += 1
                     else:
                         limit_last, limit_stable = sig_lim, 0
                     if limit_stable >= 2 and elapsed > 3.0:
-                        sched = self.scheduled_task_detected(cur_txt if cur_cnt > base_agent_cnt else tail)
+                        sched = self.scheduled_task_detected(cur_txt if cur_cnt > base_agent_cnt else banner)
                         raise MuseVideoLimitError(
                             f"账号触达视频生成限额 ({limit_kind}): {limit_msg}",
                             limit_kind=limit_kind,
@@ -1899,7 +1915,8 @@ class MuseEngine:
                 else:
                     limit_last, limit_stable = "", 0
 
-            if re.search(r"额度不足|积分不足|out of credits|达到上限|token limit", tail, re.I):
+            quota_text = (cur_txt if cur_cnt > base_agent_cnt else "") if expect == "video" else tail
+            if re.search(r"额度不足|积分不足|out of credits|达到上限|token limit", quota_text, re.I):
                 raise MuseQuotaError("账号额度不足")
             # A Stop button is also shown for messages never acknowledged by the gateway.
             if elapsed > 30.0 and cur_cnt == base_agent_cnt and re.search(
@@ -1921,6 +1938,13 @@ class MuseEngine:
                 else:
                     refusal_last, refusal_stable = refusal, 0
                 if refusal_stable >= 4 and elapsed > 8.0:
+                    if expect == "video" and latched_banner[0]:
+                        sched = self.scheduled_task_detected(cur_txt if cur_cnt > base_agent_cnt else banner)
+                        raise MuseVideoLimitError(
+                            f"账号触达视频生成限额 ({latched_banner[0]}): {latched_banner[1]}",
+                            limit_kind=latched_banner[0],
+                            scheduled_task=sched,
+                        )
                     raise MuseModelRefusalError(f"模型未生成媒体，仅返回文本: {refusal}")
             else:
                 refusal_last, refusal_stable = "", 0
@@ -1935,6 +1959,13 @@ class MuseEngine:
                         last_txt, txt_stable = cur_txt, 0
                     if txt_stable >= 15 and elapsed > 8.0:
                         clean = self._clean_model_text(cur_txt)
+                        if expect == "video" and latched_banner[0]:
+                            sched = self.scheduled_task_detected(cur_txt or tail)
+                            raise MuseVideoLimitError(
+                                f"账号触达视频生成限额 ({latched_banner[0]}): {latched_banner[1]}",
+                                limit_kind=latched_banner[0],
+                                scheduled_task=sched,
+                            )
                         if self._media_service_busy(cur_txt):
                             raise MuseServiceBusyError(
                                 f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
@@ -1977,16 +2008,24 @@ class MuseEngine:
         match = cls._VIDEO_REGION_VI_RE.search(clean.removeprefix("模型未生成媒体，仅返回文本: "))
         return match["reason"] if match else ""
 
+    _VI_WEEKLY_WINDOW = (
+        r"(?:(?:trong\s+)?(?:7\s*ngày|bảy\s*ngày)(?:\s+(?:gần\s+nhất|gần\s+đây|qua|vừa\s+qua))?"
+        r"|hàng\s+tuần|hằng\s+tuần|mỗi\s+tuần|tuần\s+này|tuần)"
+    )
+
     _WEEKLY_VIDEO_LIMIT_RE = re.compile(
         r"(?:"
-        r"you['’ʼ]?ve\s+reached\s+your\s+weekly\s+video\s+generation\s+limit"
+        r"(?:you['’ʼ]?ve|you\s+have)\s+reached\s+your\s+weekly\s+video\s+generation\s+limit"
         r"|\b(?:reached|hit|exceeded)\s+(?:(?:your|the)\s+)?(?:weekly|7[- ]day)\s+video\s+(?:generation\s+)?(?:limit|quota)\b"
         r"|\b(?:weekly|7[- ]day)\s+video\s+(?:generation\s+)?(?:limit|quota)\s+(?:has\s+been\s+|is\s+)?(?:reached|exceeded|exhausted|used\s+up)\b"
+        r"|\b(?:(?:your|the)\s+)?video\s+(?:generation\s+)?(?:limit|quota)\s+for\s+the\s+(?:last|past)\s+(?:7\s+days|week)\s+(?:has\s+been\s+|is\s+)?(?:reached|exceeded|exhausted|used\s+up)\b"
         r"|\bvideo\s+generation\s+(?:is\s+)?(?:blocked|paused|limited)\s+(?:by|due\s+to)\s+(?:(?:your|the)\s+)?(?:weekly|7[- ]day)\s+(?:video\s+)?(?:limit|quota)\b"
-        r"|\b(?:chạm|đạt|hết|vượt|bị\s+chặn\s+bởi)\s+(?:(?:đến|mức|ngưỡng)\s+)?(?:giới\s+hạn|hạn\s+mức)\s+(?:tạo|sinh)?\s*video\s+(?:trong\s+)?(?:7\s*ngày|bảy\s*ngày|hàng\s+tuần|hằng\s+tuần|mỗi\s+tuần|tuần\s+này|tuần)\b"
-        r"|\b(?:giới\s+hạn|hạn\s+mức)\s+(?:tạo|sinh)?\s*video\s+(?:trong\s+)?(?:7\s*ngày|bảy\s*ngày|hàng\s+tuần|hằng\s+tuần|tuần\s+này|tuần)\s+(?:đã\s+(?:hết|đạt|chạm)|vẫn\s+chưa\s+mở\s+lại|chưa\s+mở\s+lại)\b"
-        r"|(?:每周|每週|本周|本週|7\s*天|七天)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限)[^。！？!?\n]{0,16}(?:已达|已用完|耗尽|达到上限|用完|受限)"
-        r"|(?:已达|达到|触达|超出)[^。！？!?\n]{0,12}(?:每周|每週|本周|本週|7\s*天|七天)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限)"
+        rf"|\b(?:chạm|đạt|hết|vượt|bị(?:\s+chặn\s+(?:bởi|do))?)\s+(?:(?:đến|mức|ngưỡng)\s+)?(?:giới\s+hạn|hạn\s+mức)\s+(?:(?:tạo|sinh)\s+)?video\s+{_VI_WEEKLY_WINDOW}\b"
+        rf"|\b(?:giới\s+hạn|hạn\s+mức)\s+(?:(?:tạo|sinh)\s+)?video\s+{_VI_WEEKLY_WINDOW}\s+(?:(?:vẫn\s+)?(?:đã|đang)\s+(?:hết|đạt|chạm|bị\s+chặn)|(?:vẫn\s+)?chưa\s+(?:được\s+)?mở\s+lại)\b"
+        r"|(?:每周|每週|本周|本週|(?:过去|最近|近)\s*7\s*天|7\s*天|七天)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限|配额){1,2}[^。！？!?\n]{0,16}(?:已达|已用完|耗尽|达到上限|用完|受限|拦截|限制|阻止|挡住|卡住)"
+        r"|被\s*(?:过去|最近|近)?\s*(?:每周|每週|本周|本週|7\s*天|七天)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限|配额){1,2}[^。！？!?\n]{0,12}(?:拦截|限制|阻止|挡住|卡住|拒绝)"
+        r"|(?:已达|达到|触达|超出)[^。！？!?\n]{0,12}(?:每周|每週|本周|本週|(?:过去|最近|近)\s*7\s*天|7\s*天|七天)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限|配额)"
+        r"|(?:视频|影片)(?:生成)?(?:次数|额度|限额|配额)\s*(?:已达|达到|触达|超出|已到)\s*(?:过去|最近|近)?\s*(?:7\s*天|七天|每周|每週|本周|本週)(?:的)?(?:(?:视频|影片)(?:生成)?)?(?:上限|限额|额度|次数)"
         r")",
         re.I,
     )
@@ -2006,7 +2045,11 @@ class MuseEngine:
     )
 
     _SYSTEM_WEEKLY_BANNER_RE = re.compile(
-        r"you['’ʼ]?ve\s+reached\s+your\s+weekly\s+video\s+generation\s+limit\.\s*upgrade\s+now\s+to\s+create\s+more\s+videos",
+        r"(?:"
+        r"(?:you['’ʼ]?ve|you\s+have)\s+reached\s+your\s+weekly\s+video\s+generation\s+limit[.!\s]+upgrade\s+now\s+to\s+create\s+more\s+videos"
+        r"|bạn\s+đã\s+(?:đạt|chạm)\s+giới\s+hạn\s+tạo\s+video\s+hàng\s+tuần[.!\s]+hãy\s+nâng\s+cấp\s+ngay\s+để\s+tạo\s+nhiều\s+video\s+hơn"
+        r"|您本周的视频生成次数已用完[，,。!\s]*升级套餐可继续生成更多视频"
+        r")",
         re.I,
     )
 
@@ -2017,7 +2060,8 @@ class MuseEngine:
         r"|\bhẹn\s+(?:tự\s+)?chạy\s+lại\b"
         r"|\bcứ\s+3\s*giờ\s+thử\s+(?:lại\s+)?một\s+lần\b"
         r"|\bevery\s+3\s*hours?\b"
-        r"|定时任务|额度恢复后(?:再|自动)?(?:生成|重试)"
+        r"|定时任务|(?:每日)?自动重试队列"
+        r"|额度恢复后(?:(?:会|将)\s*(?:直接|自动)\s*按|(?:再|自动)\s*(?:重新)?(?:生成|重试))"
         r")",
         re.I,
     )
@@ -2025,6 +2069,10 @@ class MuseEngine:
     @classmethod
     def scheduled_task_detected(cls, text: str) -> bool:
         clean = unicodedata.normalize("NFC", text or "")
+        clean = re.sub(
+            r"(?:\bkhông\s+(?:tạo\s+lịch\s+|hẹn\s+(?:tự\s+)?chạy\s+lại)[^.!?\n]*"
+            r"|\bno\s+scheduled\s+task[^.!?\n]*|(?:未|没有|不再)创建定时任务[^。！？\n]*)",
+            "", clean, flags=re.I)
         return bool(clean and cls._SCHEDULED_TASK_RE.search(clean))
 
     @classmethod
@@ -2038,7 +2086,7 @@ class MuseEngine:
         if cls._DAILY_VIDEO_LIMIT_RE.search(body):
             return "LIMIT_REACHED", body[:360]
         # Scheduled task card expressly waiting for video limit to reopen (when 24h vs 7d wasn't repeated in card title)
-        if cls._SCHEDULED_TASK_RE.search(body) and re.search(
+        if cls.scheduled_task_detected(body) and re.search(
             r"(?:khi\s+(?:hết\s+)?(?:giới\s+hạn|hạn\s+mức)\s+(?:tạo\s+)?video\s*(?:mở\s+lại)?|when\s+(?:the\s+)?video\s+(?:generation\s+)?limit\s+resets?)",
             body, re.I,
         ):
@@ -2047,7 +2095,7 @@ class MuseEngine:
 
     @classmethod
     def detect_system_video_limit_banner(cls, tail: str) -> tuple[str, str]:
-        clean = cls._clean_model_text(unicodedata.normalize("NFC", tail or ""), limit=1200)
+        clean = cls._clean_model_text(unicodedata.normalize("NFC", tail or ""), limit=4000)
         m = cls._SYSTEM_WEEKLY_BANNER_RE.search(clean)
         if m:
             return "WEEKLY_VIDEO_LIMIT", m.group(0)
@@ -2786,21 +2834,36 @@ class MuseEngine:
     def _attach_image(self, image_data: str):
         """Backward-compatible single-reference wrapper."""
         self._attach_images([image_data])
+    @staticmethod
+    def _safe_id(raw: str | None) -> str:
+        val = str(raw or "").strip()
+        if not val:
+            return "-"
+        if "@" in val or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", val):
+            return "h_" + hashlib.sha256(val.encode("utf-8")).hexdigest()[:12]
+        return val
+
     # ---------------- 主流程 ----------------
     def generate(self, cookies: dict, prompt: str, expect: str = "image",
                  timeout: int = 240, expires: dict | None = None, account_id: str | None = None,
                  on_progress=None, reference_image: str | None = None,
                  reference_images: list[str] | None = None,
                  stop_event=None, on_send=None, strict_image=False) -> dict:
-        deadline = time.monotonic() + timeout
+        t_start = time.monotonic()
+        deadline = t_start + timeout
         upload = None
         local = self._ensure_local()
         local.image_stage = 'ENSURE_PAGE'
+        stages = {"page_ms": None, "attach_ms": None, "send_ms": None, "wait_ms": None, "extract_ms": None}
+        local.stage_ms = stages
+        outcome = "ok"
         try:
             self.ensure_page(cookies, expires, account_id=account_id)
             local.image_stage = 'RESET_THREAD'
             self.reset_thread(for_chat=False)
             self._scroll_bottom()
+            t_page = time.monotonic()
+            stages["page_ms"] = round((t_page - t_start) * 1000)
             refs = list(reference_images or ([] if not reference_image else [reference_image]))
             local.image_stage = 'ATTACH_REFERENCES'
             upload = self._attach_images(refs) if refs else None
@@ -2809,10 +2872,13 @@ class MuseEngine:
             local.image_stage = 'VERIFY_REFERENCES'
             if strict_image and (not upload or int(self.page.js(self._ATTACHED_COUNT_JS) or 0) != len(refs)):
                 raise MuseGenerationError('Reference count not confirmed')
+            t_attach = time.monotonic()
+            stages["attach_ms"] = round((t_attach - t_page) * 1000)
             return self._generate_attached(prompt, expect, deadline, on_progress,
                                            stop_event, (upload or {}).get("hashes") or set(),
                                            on_send=on_send, strict_image=strict_image)
-        except Exception:
+        except Exception as exc:
+            outcome = f"err:{type(exc).__name__}"
             if strict_image and self.page:
                 try:
                     from composer_diagnostics import capture
@@ -2823,15 +2889,39 @@ class MuseEngine:
         finally:
             if upload:
                 shutil.rmtree(upload["dir"], ignore_errors=True)
+            log.info(
+                "muse_stage_timing task=%s account_id=%s kind=%s outcome=%s stage=%s "
+                "page_ms=%s attach_ms=%s send_ms=%s wait_ms=%s extract_ms=%s total_ms=%d",
+                self._safe_id(getattr(local, "task_id", None)),
+                self._safe_id(account_id),
+                self._safe_id(expect),
+                outcome,
+                getattr(local, "image_stage", "-"),
+                stages["page_ms"],
+                stages["attach_ms"],
+                stages["send_ms"],
+                stages["wait_ms"],
+                stages["extract_ms"],
+                round((time.monotonic() - t_start) * 1000),
+            )
 
     def _generate_attached(self, prompt: str, expect: str, deadline: float,
                            on_progress, stop_event, upload_hashes: set, on_send=None, strict_image=False) -> dict:
-        self._ensure_local().image_stage = 'RESULT_BASELINE'
+        local = self._ensure_local()
+        stages = getattr(local, "stage_ms", None)
+        t_pre_send = time.monotonic()
+        local.image_stage = 'RESULT_BASELINE'
         atts_before = self.attachments()
         baseline_sources = {a.get(k) for a in atts_before for k in ("src", "vSrc", "iSrc") if a.get(k)}
         base = atts_before[-1] if atts_before else {}
         baseline_src = base.get("src") or ""
         base_agent_cnt = self._agent_count()
+        baseline_banner = ""
+        if expect == "video":
+            try:
+                baseline_banner = self.page.js(self._LIMIT_ALERTS_JS) or ""
+            except Exception:
+                pass
         if time.monotonic() >= deadline:
             raise MuseGenerationError("任务准备超时，已停止发送")
         if strict_image and on_send is None:
@@ -2840,22 +2930,33 @@ class MuseEngine:
             # Reported before typing/clicking: from here a failure may already
             # have reached Muse, so callers must not treat it as "never sent".
             on_send()
-        self._ensure_local().image_stage = 'SEND_PROMPT'
+        local.image_stage = 'SEND_PROMPT'
         send_result = self._send(prompt, one_send=on_send) if strict_image else self._send(prompt)
         if send_result not in ("clicked", "enter-sent"):
             raise MuseGenerationError("提示词发送未确认，已停止生成")
-        self._ensure_local().image_stage = 'WAIT_RESULT'
+        t_sent = time.monotonic()
+        if isinstance(stages, dict):
+            stages["send_ms"] = round((t_sent - t_pre_send) * 1000)
+        local.image_stage = 'WAIT_RESULT'
         os.makedirs(self.cfg.media_dir, exist_ok=True)
         # 页面若把刚上传的素材渲染成"结果"，按哈希识别出来并继续等待真正的成品
         while time.monotonic() < deadline:
             if stop_event is not None and stop_event.is_set():
                 raise MuseGenerationError("任务已取消")
             options = {'one_send': True} if strict_image else {}
-            att = self._wait_attachment(
-                baseline_src, max(0, deadline - time.monotonic()), expect, on_progress=on_progress,
-                base_agent_cnt=base_agent_cnt, base_att_cnt=len(atts_before),
-                stop_event=stop_event, baseline_sources=baseline_sources, **options
-            )
+            if expect == "video":
+                options['baseline_banner'] = baseline_banner
+            try:
+                att = self._wait_attachment(
+                    baseline_src, max(0, deadline - time.monotonic()), expect, on_progress=on_progress,
+                    base_agent_cnt=base_agent_cnt, base_att_cnt=len(atts_before),
+                    stop_event=stop_event, baseline_sources=baseline_sources, **options
+                )
+            finally:
+                if isinstance(stages, dict):
+                    stages["wait_ms"] = round((time.monotonic() - t_sent) * 1000)
+            t_seen = time.monotonic()
+            local.image_stage = 'EXTRACT_RESULT'
             if not att:
                 if not strict_image:
                     self._debug_dump("no-attachment")
@@ -2931,6 +3032,8 @@ class MuseEngine:
                 kind = "video" if ext in (".mp4", ".webm", ".mov") else "image"
                 if expect == "video" and kind != "video":
                     raise MuseGenerationError(f"期望生成视频，但提取成品类型为图片 ({ext})，拒绝以图片冒充视频交付")
+                if isinstance(stages, dict):
+                    stages["extract_ms"] = round((time.monotonic() - t_seen) * 1000)
                 return {"path": dst, "filename": name, "size": len(data), "ext": ext, "mime": mime,
                         "kind": kind,
                         "via": "blob", "attachment": att.get("tid"),
@@ -2954,6 +3057,8 @@ class MuseEngine:
             kind = "video" if ext in (".mp4", ".webm", ".mov") else "image"
             if expect == "video" and kind != "video":
                 raise MuseGenerationError(f"期望生成视频，但下载成品类型为图片 ({ext})，拒绝以图片冒充视频交付")
+            if isinstance(stages, dict):
+                stages["extract_ms"] = round((time.monotonic() - t_seen) * 1000)
             return {"path": dst, "filename": name, "size": os.path.getsize(dst), "ext": ext, "mime": "",
                     "kind": kind,
                     "via": "download", "attachment": att.get("tid"),

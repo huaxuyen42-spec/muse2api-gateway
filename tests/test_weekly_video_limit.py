@@ -112,7 +112,7 @@ def test_wait_attachment_fast_fails_on_weekly_limit_reply_and_system_banner():
 
     # Case 2: System banner outside agent bubbles (cnt == base_agent_cnt) -> also fast-fails!
     eng.page = SimpleNamespace(js=lambda script: json.dumps({
-        "cnt": 0, "txt": "", "stop": False, "tail": REAL_EN_WEEKLY,
+        "cnt": 0, "txt": "", "stop": False, "tail": REAL_EN_WEEKLY, "banner": REAL_EN_WEEKLY,
         "path": "/thread/abc", "href": "https://muse.ai/thread/abc",
     }) if "hatch-chat-groupable-bubble" in script else "[]")
     with patch.object(eng, "_scroll_bottom"), patch.object(engine_mod.time, "time", side_effect=fake_time), \
