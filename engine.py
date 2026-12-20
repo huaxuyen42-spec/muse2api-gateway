@@ -1926,12 +1926,12 @@ class MuseEngine:
 
             refusal_source = cur_txt if cur_cnt > base_agent_cnt else (
                 tail if seen_stop and not has_stop and elapsed > 20.0 else "")
-            # A Vietnamese restriction must come from this turn's agent reply,
+            # A region restriction must come from this turn's agent reply,
             # not the page tail (which can contain prompts and older replies).
-            region_vi = (
-                self.video_region_vi_text(cur_txt) if expect == "video" and cur_cnt > base_agent_cnt else ""
+            region_txt = (
+                self.detect_video_region_text(cur_txt) if expect == "video" and cur_cnt > base_agent_cnt else ""
             )
-            refusal = region_vi or self._media_refusal_text(refusal_source, expect)
+            refusal = region_txt or self._media_refusal_text(refusal_source, expect)
             if refusal and not has_stop and len(atts) <= base_att_cnt:
                 if refusal == refusal_last:
                     refusal_stable += 1
@@ -1992,21 +1992,78 @@ class MuseEngine:
         clean = re.sub(r"\s+", " ", text or "").strip()
         return clean[:limit]
 
+    _NEGATED_VIDEO_REGION_RE = re.compile(
+        r"(?:"
+        r"\b(?:không\s+phải|chứ\s+không\s+phải|khác(?:\s+với)?)\s+"
+        r"(?:(?:do|lỗi|vì|bởi|mã\s+lỗi)\s+){0,2}[^.,;—–!?\n]{0,60}?(?:quốc\s+gia|khu\s+vực)"
+        r"|\bnot\s+(?:(?:due\s+to|because\s+of)\s+[^.,;—–!?\n]{0,45}?\b(?:country|region)\b|(?:a|an|the)\s+(?:country(?:\s*(?:/|or)\s*region)?|region)\s+(?:issue|error|restriction|limit|block))"
+        r"|(?:不是|并非|不同于)(?:因为)?[^，,。；;!?\n]{0,30}?(?:国家|地区)(?:限制|不支持|不可用|问题)"
+        r")",
+        re.I,
+    )
+
     _VIDEO_REGION_VI_RE = re.compile(
-        r"(?:^|[.!?]\s+|\bhệ\s+thống\s+(?:vừa\s+)?báo\s+|\blỗi\s+403\s*:\s*|\blý\s+do\s+là\s+)"
-        r"(?P<reason>(?:tạo\s+video|video\s+generation)\s+(?:hiện\s+)?"
-        r"(?:không\s+khả\s+dụng|không\s+được\s+hỗ\s+trợ)\s+"
-        r"(?:(?:cho|với)\s+tài\s+khoản\s+này\s+)?(?:ở|tại)\s+"
-        r"(?:quốc\s+gia\s*/\s*khu\s+vực|quốc\s+gia|khu\s+vực)\s+(?:hiện\s+tại|này))\b",
+        r"(?P<reason>(?:tính\s+năng\s+)?(?:(?:tạo|sinh|dựng)\s+video|video\s+generation)\s+"
+        r"(?:hiện\s+)?(?:tạm\s+thời\s+)?(?:vẫn\s+)?"
+        r"(?:chưa\s+|không\s+)(?:khả\s+dụng|(?:được\s+)?hỗ\s+trợ|mở)\s+"
+        r"(?:(?:cho|với|đối\s+với)\s+tài\s+khoản(?:\s+này)?\s+)?"
+        r"(?:ở|tại|cho|với|trong)\s+"
+        r"(?:quốc\s+gia\s*/\s*khu\s+vực|quốc\s+gia(?:\s+(?:hoặc|hay)\s+khu\s+vực)?|khu\s+vực)"
+        r"(?:\s+(?:hiện\s+tại|này|đó|của\s+(?:tài\s+khoản(?:\s+hiện\s+tại|\s+này)?|bạn|anh\s*/?\s*chị|mình)))?)",
+        re.I,
+    )
+
+    _VIDEO_REGION_EN_RE = re.compile(
+        r"(?P<reason>(?:video\s+generation|generating\s+videos?|creating\s+videos?|(?:that|this)\s+(?:video|feature)|it)\s+"
+        r"(?:is\s+not|isn['’ʼ]?t|not|currently\s+not)\s+(?:currently\s+)?(?:available|supported)\s+"
+        r"(?:for\s+(?:your|this)\s+account\s+)?in\s+(?:your|this|the\s+current)\s+"
+        r"(?:country(?:\s*(?:/|or)\s*region)?|region)\b"
+        r"|\bnot\s+(?:available|supported)\s+in\s+your\s+(?:country(?:\s*(?:/|or)\s*region)?|region)\b)",
+        re.I,
+    )
+
+    _VIDEO_REGION_ZH_RE = re.compile(
+        r"(?P<reason>(?:当前|您(?:当前)?|所在|该|本|此)(?:账号)?(?:所在)?(?:的)?(?:国家\s*/\s*地区|国家|地区)"
+        r"[^。！？!?\n]{0,18}?(?:暂不|不|未|无法)(?:支持|可用|开放|提供)[^。！？!?\n]{0,12}?(?:视频|影片)?"
+        r"|(?:视频|影片)(?:生成|服务|功能)?(?:在)?[^。！？!?\n]{0,16}?(?:国家\s*/\s*地区|国家|地区)"
+        r"[^。！？!?\n]{0,12}?(?:暂不|不|未|无法)(?:支持|可用|开放|提供))",
         re.I,
     )
 
     @classmethod
-    def video_region_vi_text(cls, text: str) -> str:
+    def _strip_region_negations(cls, text: str) -> str:
         clean = re.sub(r"\s+", " ", unicodedata.normalize("NFC", text or "")).strip()
-        # Refusal exceptions add a prefix before the extracted reason.
-        match = cls._VIDEO_REGION_VI_RE.search(clean.removeprefix("模型未生成媒体，仅返回文本: "))
+        body = clean.removeprefix("模型未生成媒体，仅返回文本: ")
+        return cls._NEGATED_VIDEO_REGION_RE.sub(" ", body)
+
+    @classmethod
+    def video_region_vi_text(cls, text: str) -> str:
+        match = cls._VIDEO_REGION_VI_RE.search(cls._strip_region_negations(text))
         return match["reason"] if match else ""
+
+    @classmethod
+    def detect_video_region_text(cls, text: str) -> str:
+        body = cls._strip_region_negations(text)
+        if not body:
+            return ""
+        for rx in (cls._VIDEO_REGION_VI_RE, cls._VIDEO_REGION_EN_RE, cls._VIDEO_REGION_ZH_RE):
+            m = rx.search(body)
+            if m:
+                return m["reason"]
+        return ""
+
+    _NEGATED_VIDEO_LIMIT_RE = re.compile(
+        r"(?:"
+        r"\b(?:không\s+phải|chứ\s+không\s+phải|khác(?:\s+với)?)\s+"
+        r"(?:(?:do|lỗi|vì|bởi|mã\s+lỗi)\s+){0,2}(?:giới\s+hạn|hạn\s+mức)\s+"
+        r"[^.,;—–!?\n]{0,50}?(?:7\s*ngày|bảy\s*ngày|tuần|24\s*giờ|24h|ngày)"
+        r"|\bnot\s+(?:due\s+to|because\s+of|a|the)\s+[^.,;—–!?\n]{0,50}?"
+        r"(?:weekly|7[- ]day|daily|24[- ]?h(?:our)?)\s+(?:video\s+)?(?:generation\s+)?(?:limit|quota)"
+        r"|(?:不是|并非|不同于)(?:因为)?[^，,。；;!?\n]{0,30}?"
+        r"(?:每周|每週|本周|本週|7\s*天|七天|每日|24\s*小时)(?:的)?(?:视频|影片)?(?:生成)?(?:次数|额度|限额|上限|配额)"
+        r")",
+        re.I,
+    )
 
     _VI_WEEKLY_WINDOW = (
         r"(?:(?:trong\s+)?(?:7\s*ngày|bảy\s*ngày)(?:\s+(?:gần\s+nhất|gần\s+đây|qua|vừa\s+qua))?"
@@ -2017,12 +2074,12 @@ class MuseEngine:
         r"(?:"
         r"(?:you['’ʼ]?ve|you\s+have)\s+reached\s+your\s+weekly\s+video\s+generation\s+limit"
         r"|\b(?:reached|hit|exceeded)\s+(?:(?:your|the)\s+)?(?:weekly|7[- ]day)\s+video\s+(?:generation\s+)?(?:limit|quota)\b"
-        r"|\b(?:weekly|7[- ]day)\s+video\s+(?:generation\s+)?(?:limit|quota)\s+(?:has\s+been\s+|is\s+)?(?:reached|exceeded|exhausted|used\s+up)\b"
-        r"|\b(?:(?:your|the)\s+)?video\s+(?:generation\s+)?(?:limit|quota)\s+for\s+the\s+(?:last|past)\s+(?:7\s+days|week)\s+(?:has\s+been\s+|is\s+)?(?:reached|exceeded|exhausted|used\s+up)\b"
+        r"|\b(?:weekly|7[- ]day)\s+video\s+(?:generation\s+)?(?:limit|quota)\s+(?:has\s+been\s+|is\s+)?(?:reached|exceeded|exhausted|used\s+up|full)\b"
+        r"|\b(?:(?:your|the)\s+)?video\s+(?:generation\s+)?(?:limit|quota)\s+for\s+the\s+(?:last|past)\s+(?:7\s+days|week)\s+(?:has\s+been\s+|is\s+)?(?:reached|exceeded|exhausted|used\s+up|full)\b"
         r"|\bvideo\s+generation\s+(?:is\s+)?(?:blocked|paused|limited)\s+(?:by|due\s+to)\s+(?:(?:your|the)\s+)?(?:weekly|7[- ]day)\s+(?:video\s+)?(?:limit|quota)\b"
-        rf"|\b(?:chạm|đạt|hết|vượt|bị(?:\s+chặn\s+(?:bởi|do))?)\s+(?:(?:đến|mức|ngưỡng)\s+)?(?:giới\s+hạn|hạn\s+mức)\s+(?:(?:tạo|sinh)\s+)?video\s+{_VI_WEEKLY_WINDOW}\b"
-        rf"|\b(?:giới\s+hạn|hạn\s+mức)\s+(?:(?:tạo|sinh)\s+)?video\s+{_VI_WEEKLY_WINDOW}\s+(?:(?:vẫn\s+)?(?:đã|đang)\s+(?:hết|đạt|chạm|bị\s+chặn)|(?:vẫn\s+)?chưa\s+(?:được\s+)?mở\s+lại)\b"
-        r"|(?:每周|每週|本周|本週|(?:过去|最近|近)\s*7\s*天|7\s*天|七天)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限|配额){1,2}[^。！？!?\n]{0,16}(?:已达|已用完|耗尽|达到上限|用完|受限|拦截|限制|阻止|挡住|卡住)"
+        rf"|\b(?:chạm|đạt|hết|vượt|đầy|bị(?:\s+chặn\s+(?:bởi|do))?)\s+(?:(?:đến|mức|ngưỡng)\s+)?(?:giới\s+hạn|hạn\s+mức)\s+(?:(?:tạo|sinh)\s+)?video\s+{_VI_WEEKLY_WINDOW}\b"
+        rf"|\b(?:giới\s+hạn|hạn\s+mức)\s+(?:(?:tạo|sinh)\s+)?video\s+{_VI_WEEKLY_WINDOW}\s+(?:(?:vẫn\s+)?(?:đã|đang|còn|vẫn)\s+(?:hết|đạt|chạm|đầy|bị\s+chặn)|(?:vẫn\s+)?chưa\s+(?:được\s+)?mở\s+lại)\b"
+        r"|(?:每周|每週|本周|本週|(?:过去|最近|近)\s*7\s*天|7\s*天|七天)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限|配额){1,2}[^。！？!?\n]{0,16}(?:已达|已用完|耗尽|达到上限|用完|已满|受限|拦截|限制|阻止|挡住|卡住)"
         r"|被\s*(?:过去|最近|近)?\s*(?:每周|每週|本周|本週|7\s*天|七天)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限|配额){1,2}[^。！？!?\n]{0,12}(?:拦截|限制|阻止|挡住|卡住|拒绝)"
         r"|(?:已达|达到|触达|超出)[^。！？!?\n]{0,12}(?:每周|每週|本周|本週|(?:过去|最近|近)\s*7\s*天|7\s*天|七天)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限|配额)"
         r"|(?:视频|影片)(?:生成)?(?:次数|额度|限额|配额)\s*(?:已达|达到|触达|超出|已到)\s*(?:过去|最近|近)?\s*(?:7\s*天|七天|每周|每週|本周|本週)(?:的)?(?:(?:视频|影片)(?:生成)?)?(?:上限|限额|额度|次数)"
@@ -2081,14 +2138,15 @@ class MuseEngine:
         if not clean:
             return "", ""
         body = clean.removeprefix("模型未生成媒体，仅返回文本: ")
-        if cls._WEEKLY_VIDEO_LIMIT_RE.search(body):
+        probe = cls._NEGATED_VIDEO_LIMIT_RE.sub(" ", body)
+        if cls._WEEKLY_VIDEO_LIMIT_RE.search(probe):
             return "WEEKLY_VIDEO_LIMIT", body[:360]
-        if cls._DAILY_VIDEO_LIMIT_RE.search(body):
+        if cls._DAILY_VIDEO_LIMIT_RE.search(probe):
             return "LIMIT_REACHED", body[:360]
         # Scheduled task card expressly waiting for video limit to reopen (when 24h vs 7d wasn't repeated in card title)
-        if cls.scheduled_task_detected(body) and re.search(
+        if cls.scheduled_task_detected(probe) and re.search(
             r"(?:khi\s+(?:hết\s+)?(?:giới\s+hạn|hạn\s+mức)\s+(?:tạo\s+)?video\s*(?:mở\s+lại)?|when\s+(?:the\s+)?video\s+(?:generation\s+)?limit\s+resets?)",
-            body, re.I,
+            probe, re.I,
         ):
             return "LIMIT_REACHED", body[:360]
         return "", ""
@@ -2104,7 +2162,7 @@ class MuseEngine:
     @classmethod
     def _media_status_pending(cls, text: str) -> bool:
         """A success claim can precede an attachment; it is never delivery proof."""
-        if cls.detect_video_limit_text(text)[0] or cls.scheduled_task_detected(text):
+        if cls.detect_video_limit_text(text)[0] or cls.detect_video_region_text(text) or cls.scheduled_task_detected(text):
             return False
         if re.search(
                 r"(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成)|"
@@ -2956,11 +3014,11 @@ class MuseEngine:
                 if isinstance(stages, dict):
                     stages["wait_ms"] = round((time.monotonic() - t_sent) * 1000)
             t_seen = time.monotonic()
-            local.image_stage = 'EXTRACT_RESULT'
             if not att:
                 if not strict_image:
                     self._debug_dump("no-attachment")
                 raise MuseGenerationError("等待生成超时，未出现新的生成结果")
+            local.image_stage = 'EXTRACT_RESULT'
 
             data = mime = url = None
             selected_src = (att.get("vSrc") if expect == "video" else None) or att.get("src") or ""

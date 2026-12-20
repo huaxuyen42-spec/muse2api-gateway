@@ -154,18 +154,104 @@ def _write(path: str, obj):
             json.dump(obj, f, ensure_ascii=False, indent=1)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 4:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
 
 
+def _journal_file(tasks_file: str) -> str:
+    return tasks_file + ".journal.jsonl"
+
+
+def _append_journal(jpath: str, entries: list[dict]) -> int:
+    if not entries:
+        return 0
+    d = os.path.dirname(jpath)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    body = "".join(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n" for e in entries).encode("utf-8")
+    fd = os.open(jpath, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        end = os.lseek(fd, 0, os.SEEK_END)
+        prefix = b""
+        if end > 0:
+            os.lseek(fd, end - 1, os.SEEK_SET)
+            if os.read(fd, 1) != b"\n":
+                prefix = b"\n"
+            os.lseek(fd, 0, os.SEEK_END)
+        payload = prefix + body
+        os.write(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return len(payload)
+
+
+def _replay_journal(tasks: dict[str, dict], jpath: str) -> int:
+    if not os.path.isfile(jpath):
+        return 0
+    applied = 0
+    try:
+        with open(jpath, "rb") as f:
+            raw_lines = f.read().splitlines()
+    except OSError:
+        return 0
+    for raw in raw_lines:
+        if not raw.strip():
+            continue
+        try:
+            entry = json.loads(raw.decode("utf-8"))
+        except Exception:  # noqa: BLE001 - ignore trailing partial line after power loss
+            continue
+        if not isinstance(entry, dict):
+            continue
+        op = entry.get("op")
+        if op == "upsert" and isinstance(entry.get("task"), dict) and entry["task"].get("id"):
+            tasks[entry["task"]["id"]] = entry["task"]
+            applied += 1
+        elif op == "delete" and entry.get("id"):
+            tasks.pop(entry["id"], None)
+            applied += 1
+    return applied
+
+
 class Store:
+    JOURNAL_THRESHOLD = int(os.environ.get("MUSE2API_JOURNAL_THRESHOLD", "64"))
+    JOURNAL_COMPACT_OPS = int(os.environ.get("MUSE2API_JOURNAL_COMPACT_OPS", "512"))
+
     def __init__(self, cfg):
         self.cfg = cfg
         self._last_task_disk_write = 0.0
         self._tasks_dirty = False
         self._flushed_progress: dict[str, float] = {}
+        self._task_io_lock = threading.Lock()
+        self._account_io_lock = threading.Lock()
+        self._task_seq = 0
+        self._task_flushed_seq = 0
+        self._acc_seq = 0
+        self._acc_flushed_seq = 0
+        self._pending_journal: list[dict] = []
+        self._journal_ops = 0
+        self._metrics = {
+            "task_full_writes": 0,
+            "task_journal_flushes": 0,
+            "task_journal_records": 0,
+            "task_bytes_written": 0,
+            "account_writes": 0,
+            "lock_acquires": 0,
+            "lock_wait_ms_total": 0.0,
+            "lock_wait_ms_max": 0.0,
+            "disk_io_ms_total": 0.0,
+            "disk_io_ms_max": 0.0,
+        }
         self.accounts: list[dict] = _read(cfg.accounts_file, [])
         for a in self.accounts:
             ck, ce = clean_auth_cookies(a.get("cookies"), a.get("cookies_exp"))
@@ -175,11 +261,176 @@ class Store:
                 a["expires_at"] = account_expiry(
                     ce, a.get("expiry_anchor") or a.get("created_at"))
         self.tasks: dict[str, dict] = _read(cfg.tasks_file, {})
+        jpath = _journal_file(cfg.tasks_file)
+        had_journal = os.path.isfile(jpath)
+        replayed = _replay_journal(self.tasks, jpath)
+        if had_journal:
+            # Compact recovered state atomically into tasks.json BEFORE removing journal
+            # so any trailing partial line is healed and tasks.json is rollback-ready.
+            _write(cfg.tasks_file, self.tasks)
+            try:
+                os.unlink(jpath)
+            except OSError:
+                pass
+            self._journal_ops = 0
+        else:
+            self._journal_ops = replayed
+        self._video_key_index: dict[str, str] = {}
+        self._image_key_index: dict[str, str] = {}
+        self._rebuild_task_indexes()
+
+    def _acquire_lock(self):
+        t0 = time.perf_counter()
+        _LOCK.acquire()
+        wait_ms = (time.perf_counter() - t0) * 1000.0
+        self._metrics["lock_acquires"] += 1
+        self._metrics["lock_wait_ms_total"] += wait_ms
+        if wait_ms > self._metrics["lock_wait_ms_max"]:
+            self._metrics["lock_wait_ms_max"] = wait_ms
+
+    def _rebuild_task_indexes(self):
+        self._video_key_index = {}
+        self._image_key_index = {}
+        for tid, t in self.tasks.items():
+            if not isinstance(t, dict):
+                continue
+            vk = t.get("video_request_key")
+            if vk:
+                self._video_key_index[vk] = tid
+            ik = t.get("image_request_key")
+            if ik:
+                self._image_key_index[ik] = tid
+
+    def _index_task(self, tid: str, t: dict):
+        vk = t.get("video_request_key")
+        if vk:
+            self._video_key_index[vk] = tid
+        ik = t.get("image_request_key")
+        if ik:
+            self._image_key_index[ik] = tid
+
+    def write_stats(self) -> dict:
+        self._acquire_lock()
+        try:
+            return dict(self._metrics, journal_pending_ops=self._journal_ops, task_count=len(self.tasks))
+        finally:
+            _LOCK.release()
+
+    def reset_write_stats(self):
+        self._acquire_lock()
+        try:
+            for k in self._metrics:
+                self._metrics[k] = 0.0 if "ms" in k else 0
+        finally:
+            _LOCK.release()
+
+    def _persist_accounts_durable(self, target_seq: int):
+        with self._account_io_lock:
+            self._acquire_lock()
+            try:
+                if self._acc_flushed_seq >= target_seq:
+                    return
+                snap = [dict(a) for a in self.accounts]
+                seq = self._acc_seq
+            finally:
+                _LOCK.release()
+            t0 = time.perf_counter()
+            _write(self.cfg.accounts_file, snap)
+            io_ms = (time.perf_counter() - t0) * 1000.0
+            self._acquire_lock()
+            try:
+                self._acc_flushed_seq = max(self._acc_flushed_seq, seq)
+                self._metrics["account_writes"] += 1
+                self._metrics["disk_io_ms_total"] += io_ms
+                if io_ms > self._metrics["disk_io_ms_max"]:
+                    self._metrics["disk_io_ms_max"] = io_ms
+            finally:
+                _LOCK.release()
+
+    def _persist_tasks_durable(self, target_seq: int, *, force_full: bool = False):
+        jpath = _journal_file(self.cfg.tasks_file)
+        with self._task_io_lock:
+            self._acquire_lock()
+            try:
+                if not force_full and self._task_flushed_seq >= target_seq:
+                    return
+                use_journal = (
+                    not force_full
+                    and len(self.tasks) >= self.JOURNAL_THRESHOLD
+                    and bool(self._pending_journal)
+                    and (self._journal_ops + len(self._pending_journal)) < self.JOURNAL_COMPACT_OPS
+                )
+                if use_journal:
+                    batch = list(self._pending_journal)
+                    self._pending_journal.clear()
+                    snap = None
+                    compacted_pending_len = 0
+                else:
+                    batch = []
+                    # Keep _pending_journal intact until _write(tasks_file, snap) succeeds!
+                    compacted_pending_len = len(self._pending_journal)
+                    snap = {k: dict(v) for k, v in self.tasks.items()}
+                seq = self._task_seq
+            finally:
+                _LOCK.release()
+
+            t0 = time.perf_counter()
+            if snap is None:
+                written = _append_journal(jpath, batch)
+                post_snap_bytes = 0
+                post_snap_ops = 0
+            else:
+                _write(self.cfg.tasks_file, snap)
+                written = os.path.getsize(self.cfg.tasks_file) if os.path.isfile(self.cfg.tasks_file) else 0
+                # Drain only entries covered by `snap`; if concurrent threads queued newer entries
+                # while _write ran, rotate journal atomically without losing those newer entries.
+                self._acquire_lock()
+                try:
+                    del self._pending_journal[:compacted_pending_len]
+                    newer_entries = list(self._pending_journal)
+                    self._pending_journal.clear()
+                    seq = max(seq, self._task_seq)
+                finally:
+                    _LOCK.release()
+                try:
+                    if os.path.exists(jpath):
+                        os.unlink(jpath)
+                except OSError:
+                    pass
+                if newer_entries:
+                    post_snap_bytes = _append_journal(jpath, newer_entries)
+                    post_snap_ops = len(newer_entries)
+                else:
+                    post_snap_bytes = 0
+                    post_snap_ops = 0
+            io_ms = (time.perf_counter() - t0) * 1000.0
+
+            self._acquire_lock()
+            try:
+                self._task_flushed_seq = max(self._task_flushed_seq, seq)
+                self._last_task_disk_write = time.monotonic()
+                if snap is None:
+                    self._journal_ops += len(batch)
+                    self._metrics["task_journal_flushes"] += 1
+                    self._metrics["task_journal_records"] += len(batch)
+                else:
+                    self._journal_ops = post_snap_ops
+                    self._metrics["task_full_writes"] += 1
+                    if post_snap_ops:
+                        self._metrics["task_journal_flushes"] += 1
+                        self._metrics["task_journal_records"] += post_snap_ops
+                self._metrics["task_bytes_written"] += (written + post_snap_bytes)
+                self._metrics["disk_io_ms_total"] += io_ms
+                if io_ms > self._metrics["disk_io_ms_max"]:
+                    self._metrics["disk_io_ms_max"] = io_ms
+            finally:
+                _LOCK.release()
 
     # ---------- 账号 ----------
     def add_account(self, cookies: dict, label: str = "",
                     cookies_exp: dict | None = None) -> dict:
-        with _LOCK:
+        self._acquire_lock()
+        try:
             aid = uuid.uuid4().hex[:12]
             ck, exp = clean_auth_cookies(cookies, cookies_exp)
             now = int(time.time())
@@ -190,8 +441,12 @@ class Store:
                    "last_used": None, "last_keepalive": None, "use_count": 0,
                    "ok": None, "note": "", "synced_at": None}
             self.accounts.append(acc)
-            _write(self.cfg.accounts_file, self.accounts)
-            return acc
+            self._acc_seq += 1
+            seq = self._acc_seq
+        finally:
+            _LOCK.release()
+        self._persist_accounts_durable(seq)
+        return acc
 
     @staticmethod
     def public_account(account: dict) -> dict:
@@ -201,7 +456,8 @@ class Store:
         return item
 
     def list_accounts(self) -> list[dict]:
-        with _LOCK:
+        self._acquire_lock()
+        try:
             now = int(time.time())
             out = []
             for a in self.accounts:
@@ -236,13 +492,24 @@ class Store:
                 item["expires_estimated"] = not _is_pos(ce.get("hatch_vml"))
                 out.append(item)
             return out
+        finally:
+            _LOCK.release()
 
     def delete_account(self, aid: str) -> bool:
-        with _LOCK:
+        self._acquire_lock()
+        try:
             n = len(self.accounts)
             self.accounts = [a for a in self.accounts if a["id"] != aid]
-            _write(self.cfg.accounts_file, self.accounts)
-            return len(self.accounts) != n
+            changed = len(self.accounts) != n
+            seq = 0
+            if changed:
+                self._acc_seq += 1
+                seq = self._acc_seq
+        finally:
+            _LOCK.release()
+        if changed:
+            self._persist_accounts_durable(seq)
+        return changed
 
     def pick_account(self, preferred_id: str | None = None, rotate: bool = True,
                      force_rotate: bool = False, exclude_id: str | None = None,
@@ -250,7 +517,9 @@ class Store:
                      record_use: bool = True) -> dict | None:
         """选择可用账号：优先复用当前已预热的健康账号（减少切号重连耗时），每满 15 次或遇错自动轮转。
         exclude_ids: 需要排除的账号 ID 集合（例如正在被其他并发线程占用的账号）。"""
-        with _LOCK:
+        seq = 0
+        self._acquire_lock()
+        try:
             live = [a for a in self.accounts if a.get("enabled", True) and a.get("cookies")]
             if not live:
                 return None
@@ -266,31 +535,37 @@ class Store:
                     return None
                 elif len(live) > 1:
                     live = [a for a in live if a["id"] != exclude_id] or live
+            chosen = None
             if preferred_id and not rotate and not force_rotate:
                 for a in live:
                     if a["id"] == preferred_id and a.get("ok") is not False:
                         self._sticky_id = preferred_id
                         self._sticky_count = 1
-                        if record_use:
-                            a["last_used"] = time.time()
-                            a["use_count"] = a.get("use_count", 0) + 1
-                            _write(self.cfg.accounts_file, self.accounts)
-                        return a
-            healthy = [a for a in live if a.get("ok") is not False]
-            candidates = healthy if healthy else live
-            candidates.sort(key=lambda a: (a.get("last_used") or 0.0, a.get("use_count") or 0))
-            acc = candidates[0]
-            self._sticky_id = acc["id"]
-            self._sticky_count = 1
+                        chosen = a
+                        break
+            if chosen is None:
+                healthy = [a for a in live if a.get("ok") is not False]
+                candidates = healthy if healthy else live
+                candidates.sort(key=lambda a: (a.get("last_used") or 0.0, a.get("use_count") or 0))
+                chosen = candidates[0]
+                self._sticky_id = chosen["id"]
+                self._sticky_count = 1
             if record_use:
-                acc["last_used"] = time.time()
-                acc["use_count"] = acc.get("use_count", 0) + 1
-                _write(self.cfg.accounts_file, self.accounts)
-            return acc
+                chosen["last_used"] = time.time()
+                chosen["use_count"] = chosen.get("use_count", 0) + 1
+                self._acc_seq += 1
+                seq = self._acc_seq
+            result = dict(chosen)
+        finally:
+            _LOCK.release()
+        if seq:
+            self._persist_accounts_durable(seq)
+        return result
 
     def touch_keepalive(self, aid: str, ok: bool | None = True, note: str = ""):
         """ok=None 仅记录未确认的检测；保留上次账号状态、成功保活时间和有效期。"""
-        with _LOCK:
+        self._acquire_lock()
+        try:
             now_ts = int(time.time())
             for a in self.accounts:
                 if a["id"] == aid:
@@ -304,24 +579,34 @@ class Store:
                     if note:
                         a["note"] = note[:300]
                     a["checked_at"] = now_ts
-            _write(self.cfg.accounts_file, self.accounts)
+            self._acc_seq += 1
+            seq = self._acc_seq
+        finally:
+            _LOCK.release()
+        self._persist_accounts_durable(seq)
 
     def mark(self, aid: str, ok: bool, note: str = ""):
-        with _LOCK:
+        self._acquire_lock()
+        try:
             for a in self.accounts:
                 if a["id"] == aid:
                     a["ok"] = ok
                     a["note"] = note[:300]
                     a["checked_at"] = int(time.time())
-            _write(self.cfg.accounts_file, self.accounts)
+            self._acc_seq += 1
+            seq = self._acc_seq
+        finally:
+            _LOCK.release()
+        self._persist_accounts_durable(seq)
 
     def record_video_limit(self, aid: str, kind: str, until_ts: int, *,
                            reset_known: bool = False, scheduled_task: bool = False):
         """Record a video-only generation limit on one account without disabling image/chat."""
         if not aid:
             return
-        with _LOCK:
-            changed = False
+        seq = 0
+        self._acquire_lock()
+        try:
             for a in self.accounts:
                 if a["id"] == aid:
                     prev_until = int(a.get("video_limit_until") or 0)
@@ -329,43 +614,49 @@ class Store:
                     a["video_limit_until"] = max(prev_until, int(until_ts)) if not reset_known else int(until_ts)
                     a["video_limit_reset_known"] = bool(reset_known)
                     a["video_scheduled_task"] = bool(scheduled_task or a.get("video_scheduled_task"))
-                    changed = True
-            if changed:
-                _write(self.cfg.accounts_file, self.accounts)
+                    self._acc_seq += 1
+                    seq = self._acc_seq
+        finally:
+            _LOCK.release()
+        if seq:
+            self._persist_accounts_durable(seq)
 
     def clear_video_limit(self, aid: str):
         """Clear video limit metadata once a video task genuinely succeeds on this account."""
         if not aid:
             return
-        with _LOCK:
-            changed = False
+        seq = 0
+        self._acquire_lock()
+        try:
             for a in self.accounts:
                 if a["id"] == aid and (a.get("video_limit_kind") or a.get("video_limit_until")):
                     a.pop("video_limit_kind", None)
                     a.pop("video_limit_until", None)
                     a.pop("video_limit_reset_known", None)
                     a.pop("video_scheduled_task", None)
-                    changed = True
-            if changed:
-                _write(self.cfg.accounts_file, self.accounts)
+                    self._acc_seq += 1
+                    seq = self._acc_seq
+        finally:
+            _LOCK.release()
+        if seq:
+            self._persist_accounts_durable(seq)
 
     def get_account(self, aid: str) -> dict | None:
-        with _LOCK:
+        self._acquire_lock()
+        try:
             for a in self.accounts:
                 if a["id"] == aid:
-                    return a
+                    return dict(a)
             return None
+        finally:
+            _LOCK.release()
 
     def update_account(self, aid: str, **kw) -> dict | None:
-        """更新标签 / 启用状态 / cookies / 有效期等；值为 None 的字段跳过。
-
-        传了 cookies_exp 会自动重算 expires_at，不用调用方自己算。
-        估算锚点 expiry_anchor 的维护规则（避免有效期被反复虚推）：
-          - 读到了 hatch_vml 的真实 expires  -> 清空锚点，直接用真值；
-          - 读不到且锚点为空                -> 把锚点钉在当下（只钉一次）；
-          - 补入全新会话 cookie（重登）      -> 调用方显式传 expiry_anchor=now 重置。
-        """
-        with _LOCK:
+        """更新标签 / 启用状态 / cookies / 有效期等；值为 None 的字段跳过。"""
+        seq = 0
+        found = None
+        self._acquire_lock()
+        try:
             for a in self.accounts:
                 if a["id"] == aid:
                     if "cookies" in kw and kw["cookies"] is not None:
@@ -383,12 +674,19 @@ class Store:
                             a["expiry_anchor"] = int(time.time())
                         a["expires_at"] = account_expiry(
                             ce, a.get("expiry_anchor") or a.get("created_at"))
-                    _write(self.cfg.accounts_file, self.accounts)
-                    return a
-        return None
+                    self._acc_seq += 1
+                    seq = self._acc_seq
+                    found = dict(a)
+                    break
+        finally:
+            _LOCK.release()
+        if seq:
+            self._persist_accounts_durable(seq)
+        return found
 
     def stats(self) -> dict:
-        with _LOCK:
+        self._acquire_lock()
+        try:
             now = int(time.time())
             total = len(self.accounts)
             enabled = sum(1 for a in self.accounts if a.get("enabled", True))
@@ -406,29 +704,51 @@ class Store:
             return {"total": total, "enabled": enabled, "disabled": total - enabled,
                     "healthy": healthy, "error": bad,
                     "expiring": expiring, "expired": expired}
+        finally:
+            _LOCK.release()
 
     # ---------- 任务 ----------
-    TASK_PROGRESS_ONLY_FIELDS = frozenset({"progress", "queue_elapsed"})
+    TASK_PROGRESS_ONLY_FIELDS = frozenset({
+        "progress", "queue_elapsed", "started_at", "account", "attempt", "last_error",
+    })
     TASK_WRITE_MIN_INTERVAL_SEC = 3.0
     TASK_PROGRESS_FLUSH_DELTA = 10.0
 
     def create_task(self, kind: str, prompt: str, **fields) -> dict:
-        with _LOCK:
+        self._acquire_lock()
+        try:
             tid = "task_" + uuid.uuid4().hex[:20]
+            now_ts = int(time.time())
             t = {"id": tid, "object": "task", "kind": kind, "prompt": prompt,
-                 "status": "queued", "created_at": int(time.time()),
-                 "updated_at": int(time.time()), "result": None, "error": None}
+                 "status": "queued", "created_at": now_ts,
+                 "updated_at": now_ts, "result": None, "error": None}
             t.update(fields)
-            _write(self.cfg.tasks_file, {**self.tasks, tid: t})
             self.tasks[tid] = t
-            self._last_task_disk_write = time.monotonic()
-            self._tasks_dirty = False
+            self._index_task(tid, t)
             if isinstance(t.get("progress"), (int, float)):
                 self._flushed_progress[tid] = float(t["progress"])
-            return t
+            self._task_seq += 1
+            seq = self._task_seq
+            self._pending_journal.append({"op": "upsert", "task": dict(t)})
+            self._tasks_dirty = False
+        finally:
+            _LOCK.release()
+        try:
+            self._persist_tasks_durable(seq)
+        except BaseException:
+            self._acquire_lock()
+            try:
+                self.tasks.pop(tid, None)
+                self._rebuild_task_indexes()
+            finally:
+                _LOCK.release()
+            raise
+        return t
 
     def update_task(self, tid: str, **kw):
-        with _LOCK:
+        seq = 0
+        self._acquire_lock()
+        try:
             t = self.tasks.get(tid)
             if not t:
                 return None
@@ -443,60 +763,159 @@ class Store:
                 or abs(new_progress - last_flushed) >= self.TASK_PROGRESS_FLUSH_DELTA
                 or (now_mono - self._last_task_disk_write) >= self.TASK_WRITE_MIN_INTERVAL_SEC
             )
+            t.update(updated)
+            self._index_task(tid, t)
             if should_flush:
-                _write(self.cfg.tasks_file, {**self.tasks, tid: updated})
-                t.update(updated)
-                self._last_task_disk_write = now_mono
                 self._tasks_dirty = False
                 self._flushed_progress[tid] = new_progress
+                self._task_seq += 1
+                seq = self._task_seq
+                self._pending_journal.append({"op": "upsert", "task": dict(t)})
             else:
-                t.update(updated)
                 self._tasks_dirty = True
-            return t
+            res = t
+        finally:
+            _LOCK.release()
+        if seq:
+            self._persist_tasks_durable(seq)
+        return res
 
     def flush_tasks(self) -> bool:
-        """Persist any pending throttled progress updates to disk (e.g. on shutdown)."""
-        with _LOCK:
-            if not self._tasks_dirty:
+        """Persist any pending throttled updates and compact journal into tasks.json."""
+        jpath = _journal_file(self.cfg.tasks_file)
+        self._acquire_lock()
+        try:
+            has_journal = self._journal_ops > 0 or bool(self._pending_journal) or os.path.isfile(jpath)
+            if not self._tasks_dirty and not has_journal:
                 return False
-            _write(self.cfg.tasks_file, self.tasks)
-            self._last_task_disk_write = time.monotonic()
             self._tasks_dirty = False
             for tid, task in self.tasks.items():
                 if isinstance(task.get("progress"), (int, float)):
                     self._flushed_progress[tid] = float(task["progress"])
-            return True
+            self._task_seq += 1
+            seq = self._task_seq
+        finally:
+            _LOCK.release()
+        self._persist_tasks_durable(seq, force_full=True)
+        return True
 
     def get_task(self, tid: str) -> dict | None:
-        with _LOCK:
-            return self.tasks.get(tid)
+        self._acquire_lock()
+        try:
+            t = self.tasks.get(tid)
+            return dict(t) if isinstance(t, dict) else t
+        finally:
+            _LOCK.release()
+
+    def find_task_by_video_key(self, key_hash: str | None) -> dict | None:
+        if not key_hash:
+            return None
+        self._acquire_lock()
+        try:
+            tid = self._video_key_index.get(key_hash)
+            t = self.tasks.get(tid) if tid else None
+            if t and t.get("video_request_key") == key_hash:
+                return dict(t)
+            return None
+        finally:
+            _LOCK.release()
+
+    def find_task_by_image_key(self, key_hash: str | None) -> dict | None:
+        if not key_hash:
+            return None
+        self._acquire_lock()
+        try:
+            tid = self._image_key_index.get(key_hash)
+            t = self.tasks.get(tid) if tid else None
+            if t and t.get("image_request_key") == key_hash:
+                return dict(t)
+            return None
+        finally:
+            _LOCK.release()
+
+    def lookup_video_tasks(self, key_hashes: list[str]) -> dict[str, dict]:
+        """Minimal authenticated lookup by video_request_key (never exposes prompt or PII)."""
+        self._acquire_lock()
+        try:
+            found: dict[str, dict] = {}
+            for kh in key_hashes:
+                if not isinstance(kh, str) or not kh:
+                    continue
+                tid = self._video_key_index.get(kh)
+                t = self.tasks.get(tid) if tid else None
+                if not isinstance(t, dict) or t.get("video_request_key") != kh:
+                    continue
+                found[kh] = {
+                    "id": t["id"],
+                    "kind": t.get("kind", "video"),
+                    "status": t.get("status"),
+                    "account_id": t.get("account_id") or t.get("account"),
+                    "created_at": t.get("created_at"),
+                    "updated_at": t.get("updated_at"),
+                    "sent": bool(t.get("sent")),
+                    "error_code": t.get("error_code"),
+                    "scheduled_task": bool(t.get("scheduled_task")),
+                    "video_limit_reset_at": t.get("video_limit_reset_at"),
+                }
+            return found
+        finally:
+            _LOCK.release()
+
+    def has_active_tasks(self) -> bool:
+        self._acquire_lock()
+        try:
+            return any(
+                isinstance(t, dict) and t.get("status") in ("queued", "processing")
+                for t in self.tasks.values()
+            )
+        finally:
+            _LOCK.release()
 
     def list_tasks(self, limit: int = 50) -> list[dict]:
-        with _LOCK:
+        self._acquire_lock()
+        try:
             items = sorted(self.tasks.values(),
                            key=lambda t: t.get("created_at") or 0, reverse=True)
-            return items[:limit]
+            return [dict(item) for item in items[:limit]]
+        finally:
+            _LOCK.release()
 
     def delete_task(self, tid: str) -> bool:
-        with _LOCK:
-            if tid in self.tasks:
-                del self.tasks[tid]
-                self._flushed_progress.pop(tid, None)
-                _write(self.cfg.tasks_file, self.tasks)
-                self._last_task_disk_write = time.monotonic()
-                self._tasks_dirty = False
-                return True
-            return False
+        seq = 0
+        self._acquire_lock()
+        try:
+            if tid not in self.tasks:
+                return False
+            old = self.tasks.pop(tid)
+            if isinstance(old, dict):
+                if old.get("video_request_key"):
+                    self._video_key_index.pop(old["video_request_key"], None)
+                if old.get("image_request_key"):
+                    self._image_key_index.pop(old["image_request_key"], None)
+            self._flushed_progress.pop(tid, None)
+            self._tasks_dirty = False
+            self._task_seq += 1
+            seq = self._task_seq
+            self._pending_journal.append({"op": "delete", "id": tid})
+        finally:
+            _LOCK.release()
+        self._persist_tasks_durable(seq)
+        return True
 
     def clear_tasks(self, keep: int = 0) -> int:
-        with _LOCK:
+        self._acquire_lock()
+        try:
             items = sorted(self.tasks.values(),
                            key=lambda t: t.get("created_at") or 0, reverse=True)
             keep_ids = {t["id"] for t in items[:keep]}
             removed = len(self.tasks) - len(keep_ids)
             self.tasks = {k: v for k, v in self.tasks.items() if k in keep_ids}
             self._flushed_progress = {k: v for k, v in self._flushed_progress.items() if k in keep_ids}
-            _write(self.cfg.tasks_file, self.tasks)
-            self._last_task_disk_write = time.monotonic()
+            self._rebuild_task_indexes()
             self._tasks_dirty = False
-            return max(0, removed)
+            self._task_seq += 1
+            seq = self._task_seq
+        finally:
+            _LOCK.release()
+        self._persist_tasks_durable(seq, force_full=True)
+        return max(0, removed)

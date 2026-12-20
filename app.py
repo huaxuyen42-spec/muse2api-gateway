@@ -26,11 +26,13 @@ from __future__ import annotations
 from typing import Any
 
 import asyncio
+import concurrent.futures
 import copy
 from contextlib import contextmanager
 import base64
 import collections
 import binascii
+import errno
 import io
 import hashlib
 import json
@@ -1543,26 +1545,27 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
         {"request": req.model_dump(by_alias=True), "references": reference_images},
         sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     with IMAGE_TASK_LOCK:
-        tasks = list(store.tasks.values())
         if key_hash:
-            for existing in tasks:
-                if existing.get("image_request_key") == key_hash:
-                    if existing.get("image_request_hash") != request_hash:
-                        raise HTTPException(409, "Idempotency-Key reused with different request")
-                    return JSONResponse(status_code=202, content={
-                        "id": existing["id"], "task_id": existing["id"],
-                        "object": "image.task", "status": existing["status"],
-                        "progress": existing.get("progress", 0),
-                        "created_at": existing["created_at"]})
+            existing = store.find_task_by_image_key(key_hash)
+            if existing:
+                if existing.get("image_request_hash") != request_hash:
+                    raise HTTPException(409, "Idempotency-Key reused with different request")
+                return JSONResponse(status_code=202, content={
+                    "id": existing["id"], "task_id": existing["id"],
+                    "object": "image.task", "status": existing["status"],
+                    "progress": existing.get("progress", 0),
+                    "created_at": existing["created_at"]})
         # ponytail: one Chromium worker; cap admission instead of adding a broker.
         if sum(t.get("kind") == "image" and t.get("status") in ("queued", "processing")
-               for t in tasks) >= 8:
+               for t in store.list_tasks(max(len(store.tasks), 50))) >= 8:
             raise HTTPException(429, "Image queue is full; retry later")
-        task = store.create_task("image", req.prompt)
+        task = store.create_task(
+            "image", req.prompt,
+            api_prompt=prompt, size=req.size, response_format=req.response_format,
+            progress=0, queue_elapsed=0.0,
+            image_request_key=key_hash, image_request_hash=request_hash,
+        )
         tid = task["id"]
-        store.update_task(tid, api_prompt=prompt, size=req.size,
-                          response_format=req.response_format, progress=0, queue_elapsed=0.0,
-                          image_request_key=key_hash, image_request_hash=request_hash)
 
     def worker():
         timing = TaskTiming(store, tid)
@@ -1750,6 +1753,10 @@ async def images_edits(request: Request, _=Depends(auth)):
 
 # ------------------------- 生视频（异步任务） -------------------------
 VIDEO_TASK_LOCK = threading.Lock()
+ADMIT_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=max(4, min(16, int(os.environ.get("MUSE2API_ADMIT_WORKERS", "8")))),
+    thread_name_prefix="m2a-admit",
+)
 _REGION_RE = re.compile(r"国家|地区|country|region", re.I)
 _VIDEO_RESET_RE = re.compile(
     r"(?:\bresets? at\s*:?\s*|\bđặt lại lúc\s*:?\s*|重置时间\s*[:：]?\s*)"
@@ -1792,7 +1799,7 @@ def video_error_code(exc: BaseException, sent: bool) -> str:
             return "WEEKLY_VIDEO_LIMIT"
         if limit_kind == "LIMIT_REACHED":
             return "LIMIT_REACHED"
-        if _REGION_RE.search(text) or MuseEngine.video_region_vi_text(text):
+        if MuseEngine.detect_video_region_text(text):
             return "REFUSAL_REGION"
         return "REFUSAL_POLICY"
     limit_kind, _ = MuseEngine.detect_video_limit_text(text)
@@ -1809,6 +1816,50 @@ def _video_task_response(task: dict) -> dict:
             "created_at": task["created_at"], "account_id": task.get("account_id")}
 
 
+def _admit_video_task_sync(req: VideoRequest, key_hash: str | None, request_hash: str):
+    """Run validation, reference prep, idempotency dedup and single durable task write off the event loop."""
+    if key_hash:
+        with VIDEO_TASK_LOCK:
+            existing = store.find_task_by_video_key(key_hash)
+            if existing is None:
+                for cand in list(store.tasks.values()):
+                    if cand.get("video_request_key") == key_hash:
+                        existing = cand
+                        break
+            if existing:
+                if existing.get("video_request_hash") != request_hash:
+                    raise HTTPException(409, "Idempotency-Key reused with different request")
+                return existing, None, None, False
+    if req.account_id:
+        pinned = store.get_account(req.account_id)
+        if not pinned or not pinned.get("enabled", True) or not pinned.get("cookies"):
+            raise HTTPException(409, "account_id not found, disabled or without cookies")
+
+    ref_images = _prepare_reference_images(_video_references(req))
+    prompt = build_video_prompt(req, _reference_kinds(ref_images))
+
+    with VIDEO_TASK_LOCK:
+        if key_hash:
+            existing = store.find_task_by_video_key(key_hash)
+            if existing is None:
+                for cand in list(store.tasks.values()):
+                    if cand.get("video_request_key") == key_hash:
+                        existing = cand
+                        break
+            if existing:
+                if existing.get("video_request_hash") != request_hash:
+                    raise HTTPException(409, "Idempotency-Key reused with different request")
+                return existing, None, None, False
+        # Single atomic & durable write persisting task, Idempotency-Key hash, request hash and sent=False before ACK.
+        task = store.create_task(
+            "video", req.prompt,
+            api_prompt=prompt, queue_elapsed=0.0, progress=10,
+            account_id=req.account_id, sent=False,
+            video_request_key=key_hash, video_request_hash=request_hash,
+        )
+    return dict(task), ref_images, prompt, True
+
+
 @app.post("/v1/videos")
 @app.post("/v1/videos/generations")
 async def create_video(req: VideoRequest,
@@ -1820,35 +1871,15 @@ async def create_video(req: VideoRequest,
     key_hash = hashlib.sha256(idempotency_key.encode()).hexdigest() if idempotency_key else None
     request_hash = hashlib.sha256(json.dumps(
         req.model_dump(), sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
-    if key_hash:
-        with VIDEO_TASK_LOCK:
-            for existing in list(store.tasks.values()):
-                if existing.get("video_request_key") == key_hash:
-                    if existing.get("video_request_hash") != request_hash:
-                        raise HTTPException(409, "Idempotency-Key reused with different request")
-                    return _video_task_response(existing)
-    if req.account_id:
-        pinned = store.get_account(req.account_id)
-        if not pinned or not pinned.get("enabled", True) or not pinned.get("cookies"):
-            raise HTTPException(409, "account_id not found, disabled or without cookies")
 
-    ref_images = await asyncio.to_thread(
-        _prepare_reference_images, _video_references(req))
+    loop = asyncio.get_running_loop()
+    task, ref_images, prompt, is_new = await loop.run_in_executor(
+        ADMIT_EXECUTOR, _admit_video_task_sync, req, key_hash, request_hash
+    )
+    if not is_new:
+        return _video_task_response(task)
 
-    prompt = build_video_prompt(req, _reference_kinds(ref_images))
     timeout = req.timeout or CFG.video_timeout
-    with VIDEO_TASK_LOCK:
-        if key_hash:
-            # Re-check: a concurrent duplicate may have been admitted meanwhile.
-            for existing in list(store.tasks.values()):
-                if existing.get("video_request_key") == key_hash:
-                    if existing.get("video_request_hash") != request_hash:
-                        raise HTTPException(409, "Idempotency-Key reused with different request")
-                    return _video_task_response(existing)
-        task = store.create_task("video", req.prompt)
-        store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0, progress=10,
-                          account_id=req.account_id, sent=False,
-                          video_request_key=key_hash, video_request_hash=request_hash)
     tid = task["id"]
     strict = bool(req.account_id)
 
@@ -1858,8 +1889,7 @@ async def create_video(req: VideoRequest,
         used_acc = [req.account_id]
 
         def _on_acquired():
-            timing.acquired()
-            store.update_task(tid, progress=15)
+            timing.acquired(progress=15)
 
         def _on_account(aid, *_extra):
             if aid:
@@ -2764,9 +2794,19 @@ def extension_files():
 
 
 # ------------------------- 管理：任务 / 媒体 -------------------------
+class TaskLookupRequest(BaseModel):
+    video_request_keys: list[str] = Field(default_factory=list, max_length=200)
+
+
 @app.get("/admin/tasks")
 def admin_tasks(limit: int = 50, _=Depends(auth)):
     return {"tasks": store.list_tasks(limit)}
+
+
+@app.post("/admin/tasks/lookup")
+def lookup_admin_tasks(req: TaskLookupRequest, _=Depends(auth)):
+    keys = [k.strip() for k in req.video_request_keys if isinstance(k, str) and 0 < len(k.strip()) <= 128]
+    return {"found": store.lookup_video_tasks(keys)}
 
 
 @app.delete("/admin/tasks/{tid}")
@@ -2870,12 +2910,28 @@ def admin_page():
 
 # ------------------------- 账号自动保活与静默续期 -------------------------
 KEEPALIVE_LOCK = asyncio.Lock()
+KEEPALIVE_MAX_DEFER_SEC = max(60, int(os.environ.get("MUSE2API_KEEPALIVE_MAX_DEFER_SEC", "1800")))
+KEEPALIVE_BUSY_RETRY_SEC = max(5, int(os.environ.get("MUSE2API_KEEPALIVE_BUSY_RETRY_SEC", "60")))
 KEEPALIVE_STATE = {
     "running": False,
     "last_run": None,
     "last_result": None,
     "next_run": None,
+    "deferred_since": None,
+    "deferred_count": 0,
 }
+
+
+def _generation_busy() -> bool:
+    if GEN_LOCK.locked():
+        return True
+    with ACCOUNT_POOL.cond:
+        if ACCOUNT_POOL.busy_accounts:
+            return True
+    if hasattr(store, "has_active_tasks"):
+        return store.has_active_tasks()
+    tasks = getattr(store, "tasks", None)
+    return bool(isinstance(tasks, dict) and any(t.get("status") in ("queued", "processing") for t in tasks.values()))
 
 
 def _probe_account_sync(aid: str, check_quota: bool = False) -> dict:
@@ -2943,10 +2999,27 @@ async def run_keepalive_all(force: bool = False) -> dict:
     """执行账号保活：force=True 时强制刷新所有启用账号，否则刷新临期/未检账号并保持 VM 热备。"""
     async with KEEPALIVE_LOCK:
         now = int(time.time())
+        if not force and _generation_busy():
+            if KEEPALIVE_STATE["deferred_since"] is None:
+                KEEPALIVE_STATE["deferred_since"] = now
+            deferred_sec = now - int(KEEPALIVE_STATE["deferred_since"])
+            if deferred_sec < KEEPALIVE_MAX_DEFER_SEC:
+                KEEPALIVE_STATE["deferred_count"] = int(KEEPALIVE_STATE.get("deferred_count") or 0) + 1
+                KEEPALIVE_STATE["next_run"] = now + KEEPALIVE_BUSY_RETRY_SEC
+                log.info("【自动保活】检测到生成任务繁忙，已有限延迟保活 (%ds/%ds)", deferred_sec, KEEPALIVE_MAX_DEFER_SEC)
+                return {
+                    "status": "deferred",
+                    "reason": "generation_busy",
+                    "deferred_sec": deferred_sec,
+                    "max_defer_sec": KEEPALIVE_MAX_DEFER_SEC,
+                }
+            log.info("【自动保活】延迟已达上限 (%ds)，以低频模式执行必要保活", deferred_sec)
+
         KEEPALIVE_STATE["running"] = True
         KEEPALIVE_STATE["last_run"] = now
         results = []
         skipped = []
+        deferred_mid_sweep = False
 
         try:
             include_disabled = getattr(CFG, "keepalive_disabled_accounts", False)
@@ -2969,12 +3042,32 @@ async def run_keepalive_all(force: bool = False) -> dict:
                     skipped.append({"id": aid, "label": label, "reason": "会话充足且近期已保活"})
                     continue
 
+                now_cur = int(time.time())
+                if not force and _generation_busy():
+                    if KEEPALIVE_STATE["deferred_since"] is None:
+                        KEEPALIVE_STATE["deferred_since"] = now_cur
+                    if (now_cur - int(KEEPALIVE_STATE["deferred_since"])) < KEEPALIVE_MAX_DEFER_SEC:
+                        deferred_mid_sweep = True
+                        KEEPALIVE_STATE["deferred_count"] = int(KEEPALIVE_STATE.get("deferred_count") or 0) + 1
+                        break
+
                 log.info("【自动保活】正在为账号 %s (%s) 执行静默续期与 VM 唤醒...", label, aid)
                 res = await asyncio.to_thread(_probe_account_sync, aid, False)
                 results.append(res)
                 log.info("【自动保活】账号 %s 执行结果: ok=%s expires_at=%s", label, res.get("ok"), res.get("expires_at"))
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(2.0 if (not force and _generation_busy()) else 0.5)
 
+            if deferred_mid_sweep:
+                KEEPALIVE_STATE["next_run"] = int(time.time()) + KEEPALIVE_BUSY_RETRY_SEC
+                return {
+                    "status": "deferred",
+                    "reason": "generation_busy_mid_sweep",
+                    "checked_at": now,
+                    "refreshed_count": len(results),
+                    "skipped_count": len(skipped),
+                }
+
+            KEEPALIVE_STATE["deferred_since"] = None
             summary = {
                 "checked_at": now,
                 "refreshed_count": len(results),
@@ -3028,15 +3121,19 @@ async def _keepalive_loop():
     except Exception as e:  # noqa: BLE001
         log.warning("【浏览器预热】异常: %s", e)
     while True:
+        sleep_sec = 900
         try:
-            await asyncio.to_thread(_check_update_sync, True)
+            if not _generation_busy():
+                await asyncio.to_thread(_check_update_sync, True)
         except Exception:
             pass
         try:
-            await run_keepalive_all(force=False)
+            ka_res = await run_keepalive_all(force=False)
+            if isinstance(ka_res, dict) and ka_res.get("status") == "deferred":
+                sleep_sec = KEEPALIVE_BUSY_RETRY_SEC
         except Exception as e:  # noqa: BLE001
             log.error("【自动保活守护进程】轮询异常: %s", e)
-        await asyncio.sleep(900)
+        await asyncio.sleep(sleep_sec)
 
 
 @app.post("/admin/accounts/keepalive")
@@ -3328,8 +3425,142 @@ async def admin_repo_push(payload: dict = Body(default={}), _=Depends(auth)):
     return await asyncio.to_thread(_do_push)
 
 
+TRANSIENT_ACCEPT_WINERRORS = frozenset({64, 121, 995, 1236, 10053, 10054})
+TRANSIENT_ACCEPT_ERRNOS = frozenset({errno.ECONNABORTED, errno.ECONNRESET})
+
+
+def is_transient_accept_error(exc: BaseException, listener, proactor=None) -> bool:
+    if not isinstance(exc, OSError):
+        return False
+    try:
+        if listener is None or listener.fileno() == -1:
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    if proactor is not None and listener in getattr(proactor, "_stopped_serving", ()):
+        return False
+    winerr = getattr(exc, "winerror", None)
+    if winerr in TRANSIENT_ACCEPT_WINERRORS:
+        return True
+    return exc.errno in TRANSIENT_ACCEPT_ERRNOS
+
+
+def install_windows_proactor_accept_guard(loop: asyncio.AbstractEventLoop | None = None) -> bool:
+    """Prevent transient Windows IOCP AcceptEx client resets (e.g. WinError 64)
+    from triggering BaseProactorEventLoop._start_serving -> sock.close() on the listener."""
+    if loop is None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+    proactor = getattr(loop, "_proactor", None)
+    if proactor is None or not hasattr(proactor, "accept"):
+        return False
+    if getattr(proactor, "_muse_accept_guard_installed", False):
+        return True
+
+    orig_accept = proactor.accept
+    orig_get_sock = getattr(proactor, "_get_accept_socket", None)
+    captured_box: list[Any] = []
+
+    if callable(orig_get_sock):
+        def _capturing_get_accept_socket(family):
+            s = orig_get_sock(family)
+            captured_box.append(s)
+            return s
+        proactor._get_accept_socket = _capturing_get_accept_socket
+
+    def guarded_accept(listener):
+        outer = loop.create_future()
+
+        def _arm():
+            if outer.done():
+                return
+            if loop.is_closed() or listener in getattr(proactor, "_stopped_serving", ()):
+                outer.cancel()
+                return
+            try:
+                if listener.fileno() == -1:
+                    outer.cancel()
+                    return
+            except Exception as exc:  # noqa: BLE001
+                outer.set_exception(exc)
+                return
+
+            captured_box.clear()
+            try:
+                inner = orig_accept(listener)
+            except BaseException as exc:
+                conn = captured_box.pop() if captured_box else None
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                if is_transient_accept_error(exc, listener, proactor) and not loop.is_closed():
+                    log.warning("Windows AcceptEx transient reset ignored on arm (err=%s); re-arming listener", exc)
+                    loop.call_soon(_arm)
+                    return
+                if not outer.done():
+                    outer.set_exception(exc)
+                return
+
+            conn = captured_box.pop() if captured_box else None
+
+            def _on_outer_cancel(_f):
+                if _f.cancelled() and not inner.done():
+                    inner.cancel()
+
+            outer.add_done_callback(_on_outer_cancel)
+
+            def _on_inner_done(fut):
+                if outer.done():
+                    if not fut.cancelled():
+                        exc = fut.exception()
+                        if exc is None:
+                            try:
+                                c, _ = fut.result()
+                                c.close()
+                            except Exception:
+                                pass
+                        elif conn is not None:
+                            try:
+                                conn.close()
+                            except OSError:
+                                pass
+                    return
+                if fut.cancelled():
+                    outer.cancel()
+                    return
+                exc = fut.exception()
+                if exc is None:
+                    outer.set_result(fut.result())
+                    return
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                if is_transient_accept_error(exc, listener, proactor) and not loop.is_closed():
+                    log.warning("Windows AcceptEx transient reset ignored (winerror=%s err=%s); keeping listener open",
+                                getattr(exc, "winerror", None), exc)
+                    loop.call_soon(_arm)
+                    return
+                outer.set_exception(exc)
+
+            inner.add_done_callback(_on_inner_done)
+
+        _arm()
+        return outer
+
+    proactor.accept = guarded_accept
+    proactor._muse_accept_guard_installed = True
+    return True
+
+
 @app.on_event("startup")
 async def _startup():
+    install_windows_proactor_accept_guard(asyncio.get_running_loop())
     for task in list(store.tasks.values()):
         if task.get("kind") in ("image", "video") and task.get("status") in ("queued", "processing"):
             # FlowKit patch: a prompt may already be running on Muse; never call it NOT_SENT

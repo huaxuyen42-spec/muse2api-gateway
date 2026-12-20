@@ -45,9 +45,10 @@ class TaskTiming:
         self.queue_elapsed = seconds
         self.store.update_task(self.task_id, queue_elapsed=round(seconds, 1))
 
-    def acquired(self):
+    def acquired(self, *, progress: int | None = None):
         self.started = True
-        self.store.update_task(self.task_id, status="processing", started_at=time.time())
+        extra = {"progress": progress} if progress is not None else {}
+        self.store.update_task(self.task_id, status="processing", started_at=time.time(), **extra)
 
     def account(self, aid, attempt):
         self.store.update_task(self.task_id, account=aid, attempt=attempt)
