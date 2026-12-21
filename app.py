@@ -2457,6 +2457,105 @@ def import_helper_clear(_=Depends(auth)):
     return IMPORT_HELPER.clear()
 
 
+from pool_broadcast import (  # noqa: E402
+    BroadcastPromptManager,
+    BroadcastStoppedError,
+    MAX_BROADCAST_CONCURRENCY,
+    MAX_BROADCAST_PROMPT_CHARS,
+    is_dry_run,
+    simulate_dry_run_turn,
+)
+
+
+def _has_queued_media_tasks() -> bool:
+    tasks = getattr(store, "tasks", None)
+    if not isinstance(tasks, dict):
+        return False
+    return any(
+        isinstance(t, dict) and t.get("kind") in ("image", "video") and t.get("status") == "queued"
+        for t in list(tasks.values())
+    )
+
+
+def _run_broadcast_account(acc: dict, prompt: str, timeout: int, stop_event: threading.Event) -> str:
+    aid = acc["id"]
+    if stop_event.is_set():
+        raise BroadcastStoppedError("已按请求停止")
+    if is_dry_run():
+        return simulate_dry_run_turn(acc, prompt, stop_event)
+    try:
+        _bind_account_proxy(acc)
+        refreshed = _renew_and_persist(aid, wake_vm=True, force=False) or acc
+        if stop_event.is_set():
+            raise BroadcastStoppedError("已按请求停止")
+        engine.start()
+        if stop_event.is_set():
+            raise BroadcastStoppedError("已按请求停止")
+        chunks: list[str] = []
+        for chunk in engine.chat_stream(
+            refreshed["cookies"], prompt, refreshed.get("cookies_exp"),
+            timeout, account_id=aid, stop_event=stop_event,
+        ):
+            if chunk:
+                chunks.append(chunk)
+            if stop_event.is_set():
+                raise BroadcastStoppedError("已按请求停止")
+        if stop_event.is_set():
+            raise BroadcastStoppedError("已按请求停止")
+        if (store.get_account(aid) or {}).get("ok") is not True:
+            store.mark(aid, True, "")
+        _sync_cookies(aid)
+        reply = "".join(chunks).replace("\n", " ").strip()
+        return f"回复: {reply[:140]}" if reply else "已发送并收到回复"
+    except MuseAuthError as exc:
+        store.mark(aid, False, str(exc)[:200])
+        raise
+    finally:
+        try:
+            engine.close_current_page()
+        finally:
+            _clear_account_proxy()
+
+
+BROADCAST_MANAGER = BroadcastPromptManager(
+    store,
+    ACCOUNT_POOL,
+    CFG,
+    runner=_run_broadcast_account,
+    has_queued_media=_has_queued_media_tasks,
+)
+
+
+class BroadcastStartRequest(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=MAX_BROADCAST_PROMPT_CHARS)
+    concurrency: int = Field(default=5, ge=1, le=MAX_BROADCAST_CONCURRENCY)
+    timeout: int | None = Field(default=None, ge=5, le=1800)
+
+
+@app.get("/admin/broadcast/status")
+def broadcast_status(_=Depends(auth)):
+    return BROADCAST_MANAGER.status()
+
+
+@app.post("/admin/broadcast/start")
+def broadcast_start(req: BroadcastStartRequest, _=Depends(auth)):
+    try:
+        return BROADCAST_MANAGER.start(
+            prompt=req.prompt,
+            concurrency=req.concurrency,
+            timeout=req.timeout,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
+@app.post("/admin/broadcast/stop")
+def broadcast_stop(_=Depends(auth)):
+    return BROADCAST_MANAGER.stop()
+
+
 # One short-lived receipt per account; credentials are represented only by a hash.
 _PROXY_TEST_RECEIPTS: dict[str, dict] = {}
 _PROXY_TEST_RECEIPT_TTL = 300
@@ -3581,6 +3680,7 @@ async def _startup():
 
 @app.on_event("shutdown")
 def _shutdown():
+    BROADCAST_MANAGER.shutdown()
     IMPORT_HELPER.shutdown()
     engine.stop()
     store.flush_tasks()

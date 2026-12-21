@@ -2339,8 +2339,14 @@ class MuseEngine:
                     stop_event=None):
         """发一条消息，流式 yield 增量文本。"""
         timeout = int(timeout or getattr(self.cfg, "chat_timeout", 300))
+        if stop_event is not None and stop_event.is_set():
+            return
         self.ensure_page(cookies, expires, account_id=account_id)
+        if stop_event is not None and stop_event.is_set():
+            return
         self.reset_thread(for_chat=True)
+        if stop_event is not None and stop_event.is_set():
+            return
         base_agent, base_text, _ = self._poll_chat()
         self._send(prompt)
 

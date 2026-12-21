@@ -434,6 +434,59 @@
       </div>
     </div>
 
+    <div class="card" id="broadcastCard" style="border-color:rgba(52,211,153,.42)">
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:8px">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <h3 style="margin:0;flex-wrap:wrap">批量发送提示词 <span class="tag">队列调度 · 最多 N 并发 · 每号仅 1 次</span></h3>
+          <span class="badge mute" id="bcStateBadge">就绪</span>
+          <span class="badge warn" id="bcDryRunBadge" style="display:none;font-weight:650;border-color:rgba(251,191,36,.75);background:rgba(251,191,36,.18)">🧪 DRY RUN · 模拟模式（不真实发送）</span>
+        </div>
+      </div>
+      <div class="hint" data-i18n="broadcast-hint">
+        按队列向账号池中所有已启用账号发送同一条提示词：最多同时运行 <b>N</b> 个会话，完成或失败后自动继续下一个账号。每轮每个账号仅发送 <b>1 次</b>，并自动避让生图/生视频任务。
+      </div>
+      <div>
+        <label for="bcPrompt">公共提示词</label>
+        <textarea id="bcPrompt" rows="3" placeholder="输入要批量发送给所有已启用账号的公共提示词…"></textarea>
+      </div>
+      <div style="margin-top:10px;display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+        <label for="bcConcurrency" style="margin:0;display:inline-flex;align-items:center;gap:6px;font-size:12.5px;flex-wrap:wrap">
+          <span>并发配置数 (N)</span>
+          <input type="number" id="bcConcurrency" min="1" max="50" value="5" style="width:76px;padding:6px 8px">
+        </label>
+        <button class="primary-lg" id="bcBtnStart" type="button" onclick="bcStart()">▶ 全部发送</button>
+        <button class="danger" id="bcBtnStop" type="button" onclick="bcStop()" style="display:none">⏹ 停止发送</button>
+      </div>
+
+      <div id="bcProgressBox" style="display:none;margin-top:14px">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:12px;margin-bottom:6px">
+          <div id="bcSummary" class="mono"></div>
+          <div id="bcPercent" class="mono" style="color:var(--muted)" data-no-i18n>0%</div>
+        </div>
+        <div style="height:8px;background:rgba(255,255,255,.08);border-radius:999px;overflow:hidden;margin-bottom:10px">
+          <div id="bcProgressBar" style="height:100%;width:0%;background:linear-gradient(90deg,var(--accent,#4f8cff),var(--ok,#34d399));transition:width .25s ease"></div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;font-size:12px">
+          <span class="badge mute"><span>进度：</span><b id="bcCntDone" style="color:var(--text)" data-no-i18n>0/0</b></span>
+          <span class="badge info"><span>运行中：</span><b id="bcCntRunning" data-no-i18n>0</b></span>
+          <span class="badge ok"><span>成功：</span><b id="bcCntOk" data-no-i18n>0</b></span>
+          <span class="badge bad"><span>失败：</span><b id="bcCntFail" data-no-i18n>0</b></span>
+          <span class="badge warn"><span>等待中：</span><b id="bcCntPending" data-no-i18n>0</b></span>
+          <span class="badge mute" id="bcChipStopped" style="display:none"><span>已停止：</span><b id="bcCntStopped" style="color:var(--text)" data-no-i18n>0</b></span>
+        </div>
+        <div class="tblwrap" style="max-height:260px;overflow-y:auto"><table>
+          <thead><tr>
+            <th style="width:44px;position:sticky;top:0;z-index:1" data-no-i18n>#</th>
+            <th style="position:sticky;top:0;z-index:1">账号</th>
+            <th style="position:sticky;top:0;z-index:1">状态</th>
+            <th style="position:sticky;top:0;z-index:1">耗时</th>
+            <th style="position:sticky;top:0;z-index:1">详情</th>
+          </tr></thead>
+          <tbody id="bcBody"></tbody>
+        </table></div>
+      </div>
+    </div>
+
     <div class="card">
       <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:8px">
         <div style="display:flex;align-items:center;gap:10px">
@@ -871,6 +924,31 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
   </form>
 </dialog>
 
+<dialog id="bcConfirmDialog" class="proxy-dialog" aria-labelledby="bcConfirmTitle">
+  <form id="bcConfirmForm" onsubmit="event.preventDefault();bcConfirmSend()">
+    <h2 id="bcConfirmTitle">确认批量发送提示词</h2>
+    <div id="bcConfirmDryRun" style="display:none;margin:10px 0 6px;padding:8px 11px;border-radius:9px;border:1px solid rgba(251,191,36,.65);background:rgba(251,191,36,.14);color:var(--warn);font-size:12.5px;font-weight:600">
+      🧪 DRY RUN · 当前为离线模拟模式，不会向 muse.ai 发送真实提示词
+    </div>
+    <div style="margin-top:12px;display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px">
+      <div style="background:var(--bg2);border:1px solid var(--line);border-radius:9px;padding:10px 12px">
+        <div style="font-size:12px;color:var(--muted)">实际接收账号数</div>
+        <div style="font-size:20px;font-weight:650;color:var(--ok);margin-top:2px" id="bcConfirmAccounts" data-no-i18n>0</div>
+      </div>
+      <div style="background:var(--bg2);border:1px solid var(--line);border-radius:9px;padding:10px 12px">
+        <div style="font-size:12px;color:var(--muted)">并发配置数 (N)</div>
+        <div style="font-size:20px;font-weight:650;color:var(--accent);margin-top:2px" id="bcConfirmConcurrency" data-no-i18n>5</div>
+      </div>
+    </div>
+    <label style="margin-top:14px">提示词内容</label>
+    <pre class="out" id="bcConfirmPrompt" data-no-i18n style="margin:4px 0 0;max-height:170px;color:var(--text)"></pre>
+    <div class="proxy-actions">
+      <button type="button" class="ghost" id="bcConfirmCancel" onclick="$('bcConfirmDialog').close()">取消</button>
+      <button type="submit" id="bcConfirmSubmit">确认发送</button>
+    </div>
+  </form>
+</dialog>
+
 <script>
 /* ================= 界面语言 / UI language =================
  * 中文是源语言；英文通过下面的词典在渲染时替换（静态文本、动态插入的节点、alert/confirm/prompt）。
@@ -891,6 +969,52 @@ const I18N_EN = {
   "独立排队时限（秒，0 为不限）": "Separate queue timeout (seconds; 0 = unlimited)",
   "保存排队设置": "Save queue settings",
   "排队设置已保存": "Queue settings saved",
+  "批量发送提示词": "Broadcast Prompt",
+  "队列调度 · 最多 N 并发 · 每号仅 1 次": "Queue · Max N concurrent · Once per account",
+  "🧪 DRY RUN · 模拟模式（不真实发送）": "🧪 DRY RUN · Simulation (no real send)",
+  "🧪 DRY RUN · 当前为离线模拟模式，不会向 muse.ai 发送真实提示词": "🧪 DRY RUN · Offline simulation mode; no real prompts will be sent to muse.ai",
+  "公共提示词": "Shared prompt",
+  "输入要批量发送给所有已启用账号的公共提示词…": "Enter the shared prompt to send to all enabled accounts in the pool…",
+  "并发配置数 (N)": "Concurrent profiles (N)",
+  "▶ 全部发送": "▶ Send to all",
+  "⏹ 停止发送": "⏹ Stop sending",
+  "⏹ 正在停止…": "⏹ Stopping…",
+  "确认批量发送提示词": "Confirm Broadcast Prompt",
+  "实际接收账号数": "Recipient accounts",
+  "提示词内容": "Prompt content",
+  "确认发送": "Confirm & Send",
+  "就绪": "Ready",
+  "正在停止…": "Stopping…",
+  "已停止": "Stopped",
+  "已完成": "Completed",
+  "进度：": "Progress: ",
+  "运行中：": "Active: ",
+  "成功：": "Succeeded: ",
+  "失败：": "Failed: ",
+  "等待中：": "Pending: ",
+  "已停止：": "Stopped: ",
+  "耗时": "Elapsed",
+  "详情": "Details",
+  "✓ 成功": "✓ Succeeded",
+  "● 发送中": "● Sending",
+  "✗ 失败": "✗ Failed",
+  "⏹ 已停止": "⏹ Stopped",
+  "⏳ 等待中": "⏳ Pending",
+  "等待中": "Pending",
+  "正在发送提示词…": "Sending prompt…",
+  "发送成功": "Sent",
+  "已发送并收到回复": "Sent and received reply",
+  "已按请求停止": "Stopped on request",
+  "发送前已停止": "Stopped before sending",
+  "会话已过期（离线模拟）": "Session expired (offline dry-run)",
+  "账号不可用（已禁用、已删除或缺少 Cookie）": "Account unavailable (disabled, deleted, or missing cookies)",
+  "提示词不能为空": "Prompt cannot be empty",
+  "并发配置数 N 无效": "Invalid concurrent profile count N",
+  "当前已有批量发送任务正在运行，请先停止或等待完成": "A broadcast batch is already running; stop it or wait for completion",
+  "账号池中没有可用账号（需已启用且包含有效 Cookie）": "No eligible accounts in pool (must be enabled with valid cookies)",
+  "请先输入公共提示词": "Enter a shared prompt first",
+  "并发配置数 N 必须在 1 到 50 之间": "Concurrent profiles N must be between 1 and 50",
+  "已请求停止批量发送": "Requested to stop broadcast sending",
 
 "播放视频": "Play video",
   "关闭预览": "Close preview",
@@ -1316,6 +1440,7 @@ const I18N_EN_HTML = {
   "auth-banner": "\n      <b>Enter your API Key first so the page can load data</b><br>\n      <span style=\"color:var(--muted)\">\n        The API Key is this service's own \"access password\". It stops other people from using your Muse account quota.\n        It is <b style=\"color:var(--text)\">not</b> your Muse password. It is a random string generated at deploy time.<br>\n        Paste to verify and use the key on this page. Click Save or press Enter to remember it in this browser.\n      </span>\n    ",
   "model-names-hint": "\n        Model names: <code>muse-spark</code> (chat/code), <code>muse-image</code> (images), <code>muse-video</code> (videos).\n        See the \"Integration Docs\" tab for full examples.\n      ",
   "add-account-hint": "\n        Copy the <b>muse.ai</b> cookie string from your browser and paste it here. Required cookies:\n        <code>hatch_sess</code>. <code>hatch_vml</code> is an optional workspace token and does not block import.\n        For batch import, put one account per line in the format <code>label | cookie string</code> (label is optional).\n      ",
+  "broadcast-hint": "Send one shared prompt to all enabled accounts in the pool via a queue: up to <b>N</b> profiles run concurrently, advancing automatically on completion or error. Each account is sent <b>once per batch</b> and yields to image/video tasks.",
   "keepalive-hint": "The system runs <b>a dual-layer silent keep-alive every 15 minutes (48h VM lease + One-Tap 30d/90d auto session renewal)</b> and <b>fair multi-account rotation (LRU)</b>. \"Test\" actually opens muse.ai to verify the session.",
   "ext-why-hint": "\n        A small browser extension syncs <b>the muse.ai login you already have on your own computer</b>.\n        No Python, no terminal, no commands.<br>\n        <b>Why an extension is required</b>: muse.ai's login session cookie is marked\n        <code>httpOnly</code>, so page scripts (typing <code>document.cookie</code> in F12,\n        bookmarklets) can't read them. Only a browser extension's <code>cookies</code> API can.\n      ",
   "ext-unzip-hint": "\n            Unzip it to a folder you won't delete, e.g. <code>D:\\muse2api-extension</code>.\n          ",
@@ -1442,6 +1567,16 @@ const I18N_EN_PATTERNS = ([
   ["期望生成视频，但提取成品类型为图片 \\((.*?)\\)，拒绝以图片冒充视频交付", "Expected a video, but the extracted result is an image ($1); refusing to deliver an image as a video"],
   ["期望生成视频，但下载成品类型为图片 \\((.*?)\\)，拒绝以图片冒充视频交付", "Expected a video, but the downloaded result is an image ($1); refusing to deliver an image as a video"],
   ["CDP (\\S+) 超时", "CDP $1 timed out"],
+  ["发送中 \\(N=(\\d+)\\)", "Sending (N=$1)"],
+  ["🧪 DRY RUN · 发送中 \\(N=(\\d+)\\)", "🧪 DRY RUN · Sending (N=$1)"],
+  ["\\[DRY-RUN\\] 模拟发送完成 \\((\\d+) 字符\\): (.*)", "[DRY-RUN] Simulated send ($1 chars): $2"],
+  ["回复: (.*)", "Reply: $1"],
+  ["提示词过长（最多 (\\d+) 字符）", "Prompt too long (max $1 characters)"],
+  ["并发配置数 N 必须在 1 到 (\\d+) 之间", "Concurrent profiles N must be between 1 and $1"],
+  ["已开始批量发送（(\\d+) 个账号 · N=(\\d+)）", "Broadcast started ($1 accounts · N=$2)"],
+  ["已开始 DRY RUN 模拟发送（(\\d+) 个账号 · N=(\\d+)）", "DRY RUN broadcast started ($1 accounts · N=$2)"],
+  ["无法开始批量发送：(.*)", "Could not start broadcast: $1"],
+  ["停止发送失败：(.*)", "Failed to stop broadcast: $1"],
   ["✗ (.+)", "✗ $1"],
 ]).map(([re, rep]) => [new RegExp('^' + re + '$', 's'), rep]);
 const HAN_RE = /[㐀-鿿！-～　-〿]/;
@@ -2855,7 +2990,201 @@ async function ihClear(){
   }catch(e){ toast('Xóa thất bại: ' + e.message, 'bad'); }
 }
 
-function refreshAll(){ loadStatus(); loadPool(); loadApikey(); loadRepoStatus(false); loadImportHelper(); }
+/* ================= 批量发送提示词 (Pool Broadcast) ================= */
+let _bcPollTimer = null;
+let _bcWasActive = false;
+let _bcDryRun = false;
+let _bcEligibleCount = 0;
+let _bcPendingPayload = null;
+let _bcSubmitting = false;
+
+function bcStatusBadge(status){
+  switch (status){
+    case 'succeeded': return `<span class="badge ok">${esc(t('✓ 成功'))}</span>`;
+    case 'running': return `<span class="badge info">${esc(t('● 发送中'))}</span>`;
+    case 'failed': return `<span class="badge bad">${esc(t('✗ 失败'))}</span>`;
+    case 'stopped': return `<span class="badge mute">${esc(t('⏹ 已停止'))}</span>`;
+    default: return `<span class="badge warn">${esc(t('⏳ 等待中'))}</span>`;
+  }
+}
+
+function bcFormatSummary(processed, total, running, conc, ok, fail, pending, stopped, dryRun){
+  const prefix = dryRun ? '[DRY RUN] ' : '';
+  if (LANG === 'en') {
+    const sp = stopped ? ` · Stopped: ${stopped}` : '';
+    return `${prefix}Progress: ${processed}/${total} · Active: ${running}/${conc} · Succeeded: ${ok} · Failed: ${fail} · Pending: ${pending}${sp}`;
+  }
+  const sp = stopped ? ` · 已停止: ${stopped}` : '';
+  return `${prefix}进度: ${processed}/${total} · 运行中: ${running}/${conc} · 成功: ${ok} · 失败: ${fail} · 等待中: ${pending}${sp}`;
+}
+
+function bcRender(d){
+  if (!d || !Array.isArray(d.items) || !d.counts) return;
+  _bcDryRun = !!d.dry_run;
+  if (typeof d.eligible_accounts === 'number') _bcEligibleCount = d.eligible_accounts;
+  const dryBadge = $('bcDryRunBadge');
+  if (dryBadge) dryBadge.style.display = _bcDryRun ? '' : 'none';
+
+  const c = d.counts;
+  const total = c.total || 0;
+  const processed = (c.succeeded || 0) + (c.failed || 0);
+  const pct = total ? Math.round((processed / total) * 100) : 0;
+  const isActive = (d.state === 'running' || d.state === 'stopping');
+  const conc = d.concurrency || 5;
+
+  const runTxt = _bcDryRun ? `🧪 DRY RUN · 发送中 (N=${conc})` : `发送中 (N=${conc})`;
+  const stMap = {
+    idle: ['mute', t('就绪')],
+    running: ['info', t(runTxt)],
+    stopping: ['warn', t('正在停止…')],
+    stopped: ['warn', t('已停止')],
+    completed: ['ok', t('已完成')],
+  };
+  const [stCls, stTxt] = stMap[d.state] || ['mute', t(d.state || '就绪')];
+  const badge = $('bcStateBadge');
+  if (badge){ badge.className = 'badge ' + stCls; badge.textContent = stTxt; }
+
+  const btnStart = $('bcBtnStart');
+  const btnStop = $('bcBtnStop');
+  if (btnStart){
+    btnStart.style.display = isActive ? 'none' : '';
+    btnStart.disabled = isActive;
+  }
+  if (btnStop){
+    btnStop.style.display = isActive ? '' : 'none';
+    btnStop.disabled = (d.state === 'stopping');
+    btnStop.textContent = t((d.state === 'stopping') ? '⏹ 正在停止…' : '⏹ 停止发送');
+  }
+  if ($('bcPrompt')) $('bcPrompt').disabled = isActive;
+  if ($('bcConcurrency')) $('bcConcurrency').disabled = isActive;
+
+  const box = $('bcProgressBox');
+  if (!total){
+    box.style.display = 'none';
+    _bcWasActive = false;
+    bcSetPolling(false);
+    return;
+  }
+  box.style.display = '';
+  $('bcSummary').textContent = bcFormatSummary(
+    processed, total, c.running || 0, conc, c.succeeded || 0, c.failed || 0, c.pending || 0, c.stopped || 0, _bcDryRun
+  );
+  $('bcPercent').textContent = `${pct}%`;
+  $('bcProgressBar').style.width = `${pct}%`;
+  $('bcCntDone').textContent = `${processed}/${total}`;
+  $('bcCntRunning').textContent = String(c.running || 0);
+  $('bcCntOk').textContent = String(c.succeeded || 0);
+  $('bcCntFail').textContent = String(c.failed || 0);
+  $('bcCntPending').textContent = String(c.pending || 0);
+  if ($('bcChipStopped')){
+    $('bcChipStopped').style.display = c.stopped ? '' : 'none';
+    $('bcCntStopped').textContent = String(c.stopped || 0);
+  }
+
+  $('bcBody').innerHTML = d.items.map(it => {
+    const msg = it.message ? t(it.message) : '—';
+    return `<tr>
+      <td class="mono" data-no-i18n>${it.index + 1}</td>
+      <td data-no-i18n><b>${esc(it.label)}</b><div class="mono" style="font-size:10.5px">${esc(it.account_id)}</div></td>
+      <td>${bcStatusBadge(it.status)}</td>
+      <td class="mono" data-no-i18n>${it.elapsed != null ? it.elapsed.toFixed(1) + 's' : '—'}</td>
+      <td class="mono ellip" data-no-i18n title="${esc(msg)}">${esc(msg)}</td>
+    </tr>`;
+  }).join('');
+
+  if (_bcWasActive && !isActive){
+    loadPool();
+  }
+  _bcWasActive = isActive;
+  bcSetPolling(isActive);
+}
+
+function bcSetPolling(active){
+  if (active && !_bcPollTimer){
+    _bcPollTimer = setInterval(loadBroadcast, 1000);
+  } else if (!active && _bcPollTimer){
+    clearInterval(_bcPollTimer);
+    _bcPollTimer = null;
+  }
+}
+
+async function loadBroadcast(){
+  try{
+    const d = await api('/admin/broadcast/status');
+    bcRender(d);
+  }catch(_){ /* silent on initial unauthenticated load */ }
+}
+
+async function bcStart(){
+  const prompt = ($('bcPrompt').value || '').trim();
+  if (!prompt) return toast(t('请先输入公共提示词'), 'warn');
+  const rawN = Number($('bcConcurrency').value);
+  if (!Number.isInteger(rawN) || rawN < 1 || rawN > 50){
+    return toast(t('并发配置数 N 必须在 1 到 50 之间'), 'warn');
+  }
+  let eligible = accounts.filter(a => a.enabled !== false && (a.cookie_count || 0) > 0).length;
+  let dryRun = _bcDryRun;
+  try{
+    const st = await api('/admin/broadcast/status');
+    if (st) {
+      bcRender(st);
+      if (typeof st.eligible_accounts === 'number') eligible = st.eligible_accounts;
+      dryRun = !!st.dry_run;
+    }
+  }catch(_){ /* fall back to loaded pool snapshot */ }
+  if (!eligible){
+    return toast(t('账号池中没有可用账号（需已启用且包含有效 Cookie）'), 'warn');
+  }
+  _bcPendingPayload = { prompt, concurrency: rawN };
+  $('bcConfirmAccounts').textContent = String(eligible);
+  $('bcConfirmConcurrency').textContent = String(rawN);
+  $('bcConfirmPrompt').textContent = prompt;
+  if ($('bcConfirmDryRun')) $('bcConfirmDryRun').style.display = dryRun ? '' : 'none';
+  $('bcConfirmSubmit').disabled = false;
+  $('bcConfirmDialog').showModal();
+  $('bcConfirmSubmit').focus();
+}
+
+$('bcConfirmDialog').addEventListener('close', () => {
+  if (!_bcSubmitting) _bcPendingPayload = null;
+});
+
+async function bcConfirmSend(){
+  if (!_bcPendingPayload || _bcSubmitting) return;
+  const payload = _bcPendingPayload;
+  _bcSubmitting = true;
+  $('bcConfirmSubmit').disabled = true;
+  try{
+    const d = await api('/admin/broadcast/start', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    _bcPendingPayload = null;
+    $('bcConfirmDialog').close();
+    _bcWasActive = true;
+    bcRender(d);
+    const cnt = d.counts?.total || 0;
+    const msg = d.dry_run
+      ? `已开始 DRY RUN 模拟发送（${cnt} 个账号 · N=${d.concurrency}）`
+      : `已开始批量发送（${cnt} 个账号 · N=${d.concurrency}）`;
+    toast(t(msg), 'ok');
+  }catch(e){
+    toast(t('无法开始批量发送：' + e.message), 'bad');
+  }finally{
+    _bcSubmitting = false;
+    $('bcConfirmSubmit').disabled = false;
+  }
+}
+
+async function bcStop(){
+  try{
+    const d = await api('/admin/broadcast/stop', { method: 'POST', body: '{}' });
+    bcRender(d);
+    toast(t('已请求停止批量发送'), 'warn');
+  }catch(e){ toast(t('停止发送失败：' + e.message), 'bad'); }
+}
+
+function refreshAll(){ loadStatus(); loadPool(); loadApikey(); loadRepoStatus(false); loadImportHelper(); loadBroadcast(); }
 
 refreshAll();
 setInterval(() => {
