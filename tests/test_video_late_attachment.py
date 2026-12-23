@@ -17,10 +17,33 @@ ROOT = Path(__file__).resolve().parents[1]
 def load_waiter(path):
     tree = ast.parse(Path(path).read_text(encoding="utf-8"))
     engine = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MuseEngine")
-    names = {"_wait_attachment", "_clean_model_text", "_media_refusal_text", "_media_status_pending",
-             "_media_service_busy", "video_region_vi_text"}
+    names = {
+        "_wait_attachment",
+        "_clean_model_text",
+        "_media_refusal_text",
+        "_media_status_pending",
+        "_media_service_busy",
+        "_strip_region_negations",
+        "video_region_vi_text",
+        "detect_video_region_text",
+        "detect_video_limit_text",
+        "detect_system_video_limit_banner",
+        "scheduled_task_detected",
+    }
+    assign_prefixes = (
+        "_SERVICE_BUSY",
+        "_VIDEO_REGION",
+        "_NEGATED_VIDEO_",
+        "_VI_",
+        "_WEEKLY_VIDEO_LIMIT",
+        "_DAILY_VIDEO_LIMIT",
+        "_HOURLY_VIDEO_LIMIT",
+        "_SYSTEM_WEEKLY_BANNER",
+        "_SCHEDULED_TASK",
+        "_LIMIT_ALERTS_JS",
+    )
     methods = [n for n in engine.body if (isinstance(n, ast.FunctionDef) and n.name in names) or (
-        isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id.startswith(("_SERVICE_BUSY", "_VIDEO_REGION_VI"))
+        isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id.startswith(assign_prefixes)
                                           for t in n.targets))]
     module = ast.Module(body=[
         ast.ClassDef(name="MuseGenerationError", bases=[ast.Name(id="RuntimeError", ctx=ast.Load())],
@@ -28,6 +51,10 @@ def load_waiter(path):
         ast.ClassDef(name="MuseModelRefusalError", bases=[ast.Name(id="MuseGenerationError", ctx=ast.Load())],
                      keywords=[], body=[ast.Pass()], decorator_list=[]),
         ast.ClassDef(name="MuseServiceBusyError", bases=[ast.Name(id="MuseGenerationError", ctx=ast.Load())],
+                     keywords=[], body=[ast.Pass()], decorator_list=[]),
+        ast.ClassDef(name="MuseVideoLimitError", bases=[ast.Name(id="MuseGenerationError", ctx=ast.Load())],
+                     keywords=[], body=[ast.Pass()], decorator_list=[]),
+        ast.ClassDef(name="MuseQuotaError", bases=[ast.Name(id="MuseGenerationError", ctx=ast.Load())],
                      keywords=[], body=[ast.Pass()], decorator_list=[]),
         ast.ClassDef(name="Waiter", bases=[], keywords=[], body=methods, decorator_list=[]),
     ], type_ignores=[])

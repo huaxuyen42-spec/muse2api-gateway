@@ -253,6 +253,8 @@ class Store:
             "disk_io_ms_max": 0.0,
         }
         self.accounts: list[dict] = _read(cfg.accounts_file, [])
+        now_init = int(time.time())
+        upgraded_legacy_wk = False
         for a in self.accounts:
             ck, ce = clean_auth_cookies(a.get("cookies"), a.get("cookies_exp"))
             a["cookies"] = ck
@@ -260,6 +262,20 @@ class Store:
             if _is_pos(ce.get("hatch_vml")) or _is_pos(ce.get("hatch_sess")):
                 a["expires_at"] = account_expiry(
                     ce, a.get("expiry_anchor") or a.get("created_at"))
+            # One-time upgrade of active legacy 6h weekly probe cooldown to full 168h from detection.
+            v_until = int(a.get("video_limit_until") or 0)
+            if (
+                a.get("video_limit_kind") == "WEEKLY_VIDEO_LIMIT"
+                and not a.get("video_limit_reset_known")
+                and int(a.get("video_limit_window_sec") or 0) < 7 * 24 * 3600
+                and now_init < v_until <= now_init + 6 * 3600 + 300
+            ):
+                detected_ts = v_until - 6 * 3600
+                a["video_limit_until"] = detected_ts + 7 * 24 * 3600
+                a["video_limit_window_sec"] = 7 * 24 * 3600
+                upgraded_legacy_wk = True
+        if upgraded_legacy_wk:
+            _write(cfg.accounts_file, self.accounts)
         self.tasks: dict[str, dict] = _read(cfg.tasks_file, {})
         jpath = _journal_file(cfg.tasks_file)
         had_journal = os.path.isfile(jpath)
@@ -604,14 +620,25 @@ class Store:
         """Record a video-only generation limit on one account without disabling image/chat."""
         if not aid:
             return
+        now_ts = int(time.time())
         seq = 0
         self._acquire_lock()
         try:
             for a in self.accounts:
                 if a["id"] == aid:
+                    prev_kind = a.get("video_limit_kind")
                     prev_until = int(a.get("video_limit_until") or 0)
+                    if kind == "WEEKLY_VIDEO_LIMIT" and prev_kind == "WEEKLY_VIDEO_LIMIT" and prev_until > now_ts:
+                        target_until = max(prev_until, int(until_ts)) if reset_known else prev_until
+                    elif prev_kind == "WEEKLY_VIDEO_LIMIT" and prev_until > now_ts and kind != "WEEKLY_VIDEO_LIMIT":
+                        kind = "WEEKLY_VIDEO_LIMIT"
+                        target_until = prev_until
+                        reset_known = bool(a.get("video_limit_reset_known"))
+                    else:
+                        target_until = int(until_ts) if (reset_known or prev_until <= now_ts) else max(prev_until, int(until_ts))
                     a["video_limit_kind"] = kind
-                    a["video_limit_until"] = max(prev_until, int(until_ts)) if not reset_known else int(until_ts)
+                    a["video_limit_until"] = target_until
+                    a["video_limit_window_sec"] = max(int(a.get("video_limit_window_sec") or 0), max(0, target_until - now_ts)) if kind == "WEEKLY_VIDEO_LIMIT" else max(0, target_until - now_ts)
                     a["video_limit_reset_known"] = bool(reset_known)
                     a["video_scheduled_task"] = bool(scheduled_task or a.get("video_scheduled_task"))
                     self._acc_seq += 1
@@ -632,6 +659,7 @@ class Store:
                 if a["id"] == aid and (a.get("video_limit_kind") or a.get("video_limit_until")):
                     a.pop("video_limit_kind", None)
                     a.pop("video_limit_until", None)
+                    a.pop("video_limit_window_sec", None)
                     a.pop("video_limit_reset_known", None)
                     a.pop("video_scheduled_task", None)
                     self._acc_seq += 1

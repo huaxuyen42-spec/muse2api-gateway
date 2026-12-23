@@ -1762,8 +1762,11 @@ _VIDEO_RESET_RE = re.compile(
     r"(?:\bresets? at\s*:?\s*|\bđặt lại lúc\s*:?\s*|重置时间\s*[:：]?\s*)"
     r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))"
     r"(?![\w:+-])", re.I)
-WEEKLY_VIDEO_PROBE_SEC = 6 * 3600
+WEEKLY_VIDEO_COOLDOWN_SEC = 7 * 24 * 3600
+WEEKLY_VIDEO_PROBE_SEC = WEEKLY_VIDEO_COOLDOWN_SEC
 DAILY_VIDEO_COOLDOWN_SEC = 24 * 3600
+HOURLY_VIDEO_COOLDOWN_SEC = 3600
+VIDEO_LIMIT_CODES = ("WEEKLY_VIDEO_LIMIT", "LIMIT_REACHED", "HOURLY_VIDEO_LIMIT")
 
 
 def video_limit_reset_at(text: str) -> str | None:
@@ -1790,20 +1793,18 @@ def video_error_code(exc: BaseException, sent: bool) -> str:
     if isinstance(exc, MuseServiceBusyError):
         return "SERVICE_BUSY"
     if isinstance(exc, MuseVideoLimitError):
-        return "WEEKLY_VIDEO_LIMIT" if exc.limit_kind == "WEEKLY_VIDEO_LIMIT" else "LIMIT_REACHED"
+        return exc.limit_kind if exc.limit_kind in VIDEO_LIMIT_CODES else "LIMIT_REACHED"
     if isinstance(exc, MuseQuotaError) or "账号额度不足" in text:
         return "QUOTA_EXHAUSTED"
     if isinstance(exc, MuseModelRefusalError):
         limit_kind, _ = MuseEngine.detect_video_limit_text(text)
-        if limit_kind == "WEEKLY_VIDEO_LIMIT":
-            return "WEEKLY_VIDEO_LIMIT"
-        if limit_kind == "LIMIT_REACHED":
-            return "LIMIT_REACHED"
+        if limit_kind in VIDEO_LIMIT_CODES:
+            return limit_kind
         if MuseEngine.detect_video_region_text(text):
             return "REFUSAL_REGION"
         return "REFUSAL_POLICY"
     limit_kind, _ = MuseEngine.detect_video_limit_text(text)
-    if limit_kind in ("WEEKLY_VIDEO_LIMIT", "LIMIT_REACHED"):
+    if limit_kind in VIDEO_LIMIT_CODES:
         return limit_kind
     if "等待生成超时" in text or "生成时限已到" in text:
         return "TIMEOUT"
@@ -1920,21 +1921,28 @@ async def create_video(req: VideoRequest,
         except Exception as exc:  # noqa: BLE001
             code = video_error_code(exc, sent[0])
             err_text = str(exc)
-            reset_at = video_limit_reset_at(err_text) if code in ("LIMIT_REACHED", "WEEKLY_VIDEO_LIMIT") else None
+            reset_at = video_limit_reset_at(err_text) if code in VIDEO_LIMIT_CODES else None
             sched = (
                 bool(getattr(exc, "scheduled_task", False))
                 or MuseEngine.scheduled_task_detected(err_text)
             ) if sent[0] else False
-            if code in ("LIMIT_REACHED", "WEEKLY_VIDEO_LIMIT") and used_acc[0]:
+            if code in VIDEO_LIMIT_CODES and used_acc[0]:
                 until_ts = None
                 if reset_at:
                     try:
                         until_ts = int(datetime.fromisoformat(reset_at.replace("Z", "+00:00")).timestamp())
                     except ValueError:
                         until_ts = None
-                fallback = WEEKLY_VIDEO_PROBE_SEC if code == "WEEKLY_VIDEO_LIMIT" else DAILY_VIDEO_COOLDOWN_SEC
+                now_ts = int(time.time())
+                if code == "WEEKLY_VIDEO_LIMIT":
+                    min_weekly = now_ts + WEEKLY_VIDEO_COOLDOWN_SEC
+                    target_ts = max(until_ts, min_weekly) if until_ts else min_weekly
+                elif code == "HOURLY_VIDEO_LIMIT":
+                    target_ts = until_ts if (until_ts and until_ts > now_ts) else (now_ts + HOURLY_VIDEO_COOLDOWN_SEC)
+                else:
+                    target_ts = until_ts if (until_ts and until_ts > now_ts) else (now_ts + DAILY_VIDEO_COOLDOWN_SEC)
                 store.record_video_limit(
-                    used_acc[0], code, until_ts or (int(time.time()) + fallback),
+                    used_acc[0], code, target_ts,
                     reset_known=bool(until_ts), scheduled_task=sched,
                 )
             store.update_task(tid, status="failed", **timing.finish(), error=err_text,
@@ -2744,6 +2752,12 @@ def relogin(_=Depends(auth)):
 
 
 # ------------------------- 管理：额度 -------------------------
+@app.post("/admin/accounts/{aid}/video-limit/clear")
+def clear_account_video_limit(aid: str, _=Depends(auth)):
+    store.clear_video_limit(aid)
+    return {"ok": True}
+
+
 @app.post("/admin/accounts/{aid}/quota")
 async def query_quota(aid: str, _=Depends(auth)):
     """打开 muse.ai 的 Settings 面板读该账号的额度（实时），并缓存到账号记录。

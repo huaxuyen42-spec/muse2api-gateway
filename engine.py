@@ -1809,6 +1809,23 @@ class MuseEngine:
                     matching_atts.append(a)
 
             att = matching_atts[-1] if matching_atts else None
+            has_new_matching_att = False
+            for m_att in matching_atts:
+                m_src = m_att.get("src") or ""
+                m_vsrc = m_att.get("vSrc") or ""
+                m_check = (
+                    (m_vsrc if m_vsrc else (m_src if (m_src.endswith((".mp4", ".webm", ".mov")) or m_att.get("videoWrapper")) else ""))
+                    if expect == "video"
+                    else m_src
+                )
+                if m_check and m_check not in baseline_sources:
+                    has_new_matching_att = True
+                    break
+            has_new_video_card = expect == "video" and any(
+                "video" in (a.get("tid") or "").lower()
+                and any((a.get(k) or "") not in baseline_sources for k in ("src", "vSrc", "iSrc") if a.get(k))
+                for a in atts
+            )
             if att:
                 src = att.get("src") or ""
                 v_src = att.get("vSrc") or ""
@@ -1833,6 +1850,7 @@ class MuseEngine:
             elapsed = time.time() - t_start
             cur_cnt = base_agent_cnt
             cur_txt = ""
+            turn_txt = ""
             has_stop = False
             tail = ""
             try:
@@ -1840,13 +1858,16 @@ class MuseEngine:
                     var bs=[].slice.call(document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
                         .filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});
                     var lastTxt = bs.length ? (bs[bs.length-1].innerText||'').trim() : '';
+                    var turnBs = bs.slice(%d);
+                    var turnTxt = turnBs.map(function(b){return (b.innerText||'').trim();}).filter(Boolean).join('\\n');
                     var hasStop = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
                         || document.querySelector('button[aria-label*="Stop" i]')
                         || document.querySelector('button[aria-label*="停止"]'));
                     var fullTxt = document.body ? (document.body.innerText||'') : '';
                     var tail = fullTxt.slice(-1200);
-                    var banner = (""" + self._LIMIT_ALERTS_JS + """);
-                    return JSON.stringify({cnt: bs.length, txt: lastTxt, stop: hasStop, tail: tail, banner: banner,
+                    var banner = (""" % max(0, int(base_agent_cnt)) + self._LIMIT_ALERTS_JS + """);
+                    return JSON.stringify({cnt: bs.length, txt: turnBs.length ? turnTxt : lastTxt, turn_txt: turnTxt,
+                        stop: hasStop, tail: tail, banner: banner,
                         path: location.pathname || '', href: location.href || ''});
                 })()""")
                 st = json.loads(st_raw) if st_raw else {}
@@ -1856,10 +1877,15 @@ class MuseEngine:
             banner = st.get("banner") or ""
             cur_cnt = int(st.get("cnt") or 0)
             cur_txt = st.get("txt") or ""
+            turn_txt = (
+                (st.get("turn_txt") or "")
+                if "turn_txt" in st
+                else (cur_txt if cur_cnt > base_agent_cnt else "")
+            )
             has_stop = bool(st.get("stop"))
             path = st.get("path") or ""
             seen_stop = seen_stop or has_stop
-            state = (cur_cnt, cur_txt, len(atts), has_stop, path)
+            state = (cur_cnt, turn_txt or cur_txt, len(atts), has_stop, path)
             if previous_state is None or state != previous_state:
                 last_activity = time.time()
                 previous_state = state
@@ -1895,18 +1921,18 @@ class MuseEngine:
                     sys_kind, sys_msg = self.detect_system_video_limit_banner(banner)
                     if sys_kind and sys_msg != old_banner:
                         latched_banner = (sys_kind, sys_msg)
-                limit_probe = cur_txt if cur_cnt > base_agent_cnt else ""
+                limit_probe = turn_txt if cur_cnt > base_agent_cnt else ""
                 limit_kind, limit_msg = self.detect_video_limit_text(limit_probe)
                 if not limit_kind and latched_banner[0]:
                     limit_kind, limit_msg = latched_banner
-                if limit_kind and not has_stop and len(atts) <= base_att_cnt:
+                if limit_kind and not has_stop and not has_new_matching_att:
                     sig_lim = limit_kind
                     if sig_lim == limit_last:
                         limit_stable += 1
                     else:
                         limit_last, limit_stable = sig_lim, 0
                     if limit_stable >= 2 and elapsed > 3.0:
-                        sched = self.scheduled_task_detected(cur_txt if cur_cnt > base_agent_cnt else banner)
+                        sched = self.scheduled_task_detected(turn_txt if cur_cnt > base_agent_cnt else banner)
                         raise MuseVideoLimitError(
                             f"账号触达视频生成限额 ({limit_kind}): {limit_msg}",
                             limit_kind=limit_kind,
@@ -1915,7 +1941,7 @@ class MuseEngine:
                 else:
                     limit_last, limit_stable = "", 0
 
-            quota_text = (cur_txt if cur_cnt > base_agent_cnt else "") if expect == "video" else tail
+            quota_text = (turn_txt if cur_cnt > base_agent_cnt else "") if expect == "video" else tail
             if re.search(r"额度不足|积分不足|out of credits|达到上限|token limit", quota_text, re.I):
                 raise MuseQuotaError("账号额度不足")
             # A Stop button is also shown for messages never acknowledged by the gateway.
@@ -1924,22 +1950,22 @@ class MuseEngine:
                 raise MuseGenerationError(
                     "提示词未成功送达后端（Still sending / Delivery not confirmed），终止等待并重试")
 
-            refusal_source = cur_txt if cur_cnt > base_agent_cnt else (
+            refusal_source = turn_txt if cur_cnt > base_agent_cnt else (
                 tail if seen_stop and not has_stop and elapsed > 20.0 else "")
             # A region restriction must come from this turn's agent reply,
             # not the page tail (which can contain prompts and older replies).
             region_txt = (
-                self.detect_video_region_text(cur_txt) if expect == "video" and cur_cnt > base_agent_cnt else ""
+                self.detect_video_region_text(turn_txt) if expect == "video" and cur_cnt > base_agent_cnt else ""
             )
             refusal = region_txt or self._media_refusal_text(refusal_source, expect)
-            if refusal and not has_stop and len(atts) <= base_att_cnt:
+            if refusal and not has_stop and not has_new_matching_att:
                 if refusal == refusal_last:
                     refusal_stable += 1
                 else:
                     refusal_last, refusal_stable = refusal, 0
                 if refusal_stable >= 4 and elapsed > 8.0:
                     if expect == "video" and latched_banner[0]:
-                        sched = self.scheduled_task_detected(cur_txt if cur_cnt > base_agent_cnt else banner)
+                        sched = self.scheduled_task_detected(turn_txt if cur_cnt > base_agent_cnt else banner)
                         raise MuseVideoLimitError(
                             f"账号触达视频生成限额 ({latched_banner[0]}): {latched_banner[1]}",
                             limit_kind=latched_banner[0],
@@ -1949,24 +1975,24 @@ class MuseEngine:
             else:
                 refusal_last, refusal_stable = "", 0
 
-            if cur_cnt > base_agent_cnt and cur_txt and not has_stop and len(atts) <= base_att_cnt:
+            if cur_cnt > base_agent_cnt and turn_txt and not has_stop and not has_new_matching_att and not has_new_video_card:
                 # Media-status text can precede a real attachment; do not fail on it.
-                is_media_report = self._media_status_pending(cur_txt)
+                is_media_report = self._media_status_pending(turn_txt)
                 if not is_media_report:
-                    if cur_txt == last_txt:
+                    if turn_txt == last_txt:
                         txt_stable += 1
                     else:
-                        last_txt, txt_stable = cur_txt, 0
+                        last_txt, txt_stable = turn_txt, 0
                     if txt_stable >= 15 and elapsed > 8.0:
-                        clean = self._clean_model_text(cur_txt)
+                        clean = self._clean_model_text(turn_txt)
                         if expect == "video" and latched_banner[0]:
-                            sched = self.scheduled_task_detected(cur_txt or tail)
+                            sched = self.scheduled_task_detected(turn_txt or tail)
                             raise MuseVideoLimitError(
                                 f"账号触达视频生成限额 ({latched_banner[0]}): {latched_banner[1]}",
                                 limit_kind=latched_banner[0],
                                 scheduled_task=sched,
                             )
-                        if self._media_service_busy(cur_txt):
+                        if self._media_service_busy(turn_txt):
                             raise MuseServiceBusyError(
                                 f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
                         raise MuseModelRefusalError(
@@ -2055,12 +2081,16 @@ class MuseEngine:
     _NEGATED_VIDEO_LIMIT_RE = re.compile(
         r"(?:"
         r"\b(?:không\s+phải|chứ\s+không\s+phải|khác(?:\s+với)?)\s+"
-        r"(?:(?:do|lỗi|vì|bởi|mã\s+lỗi)\s+){0,2}(?:giới\s+hạn|hạn\s+mức)\s+"
-        r"[^.,;—–!?\n]{0,50}?(?:7\s*ngày|bảy\s*ngày|tuần|24\s*giờ|24h|ngày)"
-        r"|\bnot\s+(?:due\s+to|because\s+of|a|the)\s+[^.,;—–!?\n]{0,50}?"
-        r"(?:weekly|7[- ]day|daily|24[- ]?h(?:our)?)\s+(?:video\s+)?(?:generation\s+)?(?:limit|quota)"
+        r"(?:(?:do|lỗi|vì|bởi|mã\s+lỗi)\s+){0,2}"
+        r"(?:(?:hệ\s+thống\s+(?:tạo|sinh|dựng)\s+video\s+)?(?:đã\s+)?(?:chạm|đạt|hết|vượt)\s+)?"
+        r"(?:giới\s+hạn|hạn\s+mức)\s+"
+        r"[^.!?\n]{0,85}?(?:7\s*ngày|bảy\s*ngày|tuần|24\s*giờ|24h|ngày|(?:1\s*)?giờ)"
+        r"|\bnot\s+(?:due\s+to|because\s+of|a|an|the)\s+[^.,;—–!?\n]{0,55}?"
+        r"(?:weekly|7[- ]day|daily|24[- ]?h(?:our)?|hourly|1[- ]?h(?:our)?|(?:past|last)\s+hour)\s+"
+        r"(?:video\s+)?(?:generation\s+)?(?:limit|quota)"
         r"|(?:不是|并非|不同于)(?:因为)?[^，,。；;!?\n]{0,30}?"
-        r"(?:每周|每週|本周|本週|7\s*天|七天|每日|24\s*小时)(?:的)?(?:视频|影片)?(?:生成)?(?:次数|额度|限额|上限|配额)"
+        r"(?:每周|每週|本周|本週|7\s*天|七天|每日|24\s*小时|每小时|每小時|(?:过去|最近|近)?\s*(?:1|一)\s*(?:个)?小时|1\s*小时|一小时)"
+        r"(?:的)?(?:视频|影片)?(?:生成)?(?:次数|额度|限额|上限|配额)"
         r")",
         re.I,
     )
@@ -2069,34 +2099,68 @@ class MuseEngine:
         r"(?:(?:trong\s+)?(?:7\s*ngày|bảy\s*ngày)(?:\s+(?:gần\s+nhất|gần\s+đây|qua|vừa\s+qua))?"
         r"|hàng\s+tuần|hằng\s+tuần|mỗi\s+tuần|tuần\s+này|tuần)"
     )
+    _VI_DAILY_WINDOW = (
+        r"(?:(?:trong\s+)?(?:24\s*giờ|24h)(?:\s+(?:gần\s+nhất|gần\s+đây|qua|vừa\s+qua))?"
+        r"|hằng\s+ngày|hàng\s+ngày|mỗi\s+ngày|trong\s+ngày|hôm\s+nay|ngày)"
+    )
+    _VI_HOURLY_WINDOW = (
+        r"(?:(?:trong\s+)?(?<!24\s)(?<!24)(?:1\s*giờ|một\s+giờ|60\s*phút)(?:\s+(?:gần\s+nhất|gần\s+đây|qua|vừa\s+qua))?"
+        r"|trong\s+giờ\s+(?:qua|vừa\s+qua|gần\s+nhất|này)|hàng\s+giờ|hằng\s+giờ|mỗi\s+giờ)"
+    )
+    _VI_VIDEO_SUBJ = (
+        r"(?:(?:hệ\s+thống|tính\s+năng|dịch\s+vụ|công\s+cụ|lượt|yêu\s+cầu)\s+)?"
+        r"(?:(?:tạo|sinh|dựng)\s+video|video)\s+"
+        r"(?:hiện\s+|vừa\s+)?(?:đã\s+|đang\s+|vẫn\s+(?:đã\s+|đang\s+)?)?"
+        r"(?:chạm|đạt|hết|vượt|đầy|bị(?:\s+chặn(?:\s+(?:bởi|do))?)?)\s+"
+        r"(?:(?:đến|mức|ngưỡng)\s+)?(?:giới\s+hạn|hạn\s+mức)(?:\s+(?:(?:tạo|sinh|dựng)\s+)?video)?"
+    )
 
     _WEEKLY_VIDEO_LIMIT_RE = re.compile(
         r"(?:"
         r"(?:you['’ʼ]?ve|you\s+have)\s+reached\s+your\s+weekly\s+video\s+generation\s+limit"
-        r"|\b(?:reached|hit|exceeded)\s+(?:(?:your|the)\s+)?(?:weekly|7[- ]day)\s+video\s+(?:generation\s+)?(?:limit|quota)\b"
+        r"|\b(?:reached|hit|exceeded)\s+(?:(?:your|the|its)\s+)?(?:weekly|7[- ]day)\s+video\s+(?:generation\s+)?(?:limit|quota)\b"
         r"|\b(?:weekly|7[- ]day)\s+video\s+(?:generation\s+)?(?:limit|quota)\s+(?:has\s+been\s+|is\s+)?(?:reached|exceeded|exhausted|used\s+up|full)\b"
-        r"|\b(?:(?:your|the)\s+)?video\s+(?:generation\s+)?(?:limit|quota)\s+for\s+the\s+(?:last|past)\s+(?:7\s+days|week)\s+(?:has\s+been\s+|is\s+)?(?:reached|exceeded|exhausted|used\s+up|full)\b"
-        r"|\bvideo\s+generation\s+(?:is\s+)?(?:blocked|paused|limited)\s+(?:by|due\s+to)\s+(?:(?:your|the)\s+)?(?:weekly|7[- ]day)\s+(?:video\s+)?(?:limit|quota)\b"
-        rf"|\b(?:chạm|đạt|hết|vượt|đầy|bị(?:\s+chặn\s+(?:bởi|do))?)\s+(?:(?:đến|mức|ngưỡng)\s+)?(?:giới\s+hạn|hạn\s+mức)\s+(?:(?:tạo|sinh)\s+)?video\s+{_VI_WEEKLY_WINDOW}\b"
-        rf"|\b(?:giới\s+hạn|hạn\s+mức)\s+(?:(?:tạo|sinh)\s+)?video\s+{_VI_WEEKLY_WINDOW}\s+(?:(?:vẫn\s+)?(?:đã|đang|còn|vẫn)\s+(?:hết|đạt|chạm|đầy|bị\s+chặn)|(?:vẫn\s+)?chưa\s+(?:được\s+)?mở\s+lại)\b"
+        r"|\b(?:(?:your|the|its)\s+)?(?:video\s+(?:generation\s+)?(?:system\s+)?)?(?:limit|quota)\s+for\s+the\s+(?:last|past)\s+(?:7\s+days|week)\s+(?:has\s+been\s+|is\s+)?(?:reached|exceeded|exhausted|used\s+up|full)\b"
+        r"|\bvideo\s+generation\s+(?:system\s+)?(?:is\s+|has\s+)?(?:blocked|paused|limited|reached|exceeded)\s+(?:by|due\s+to|its)?\s*(?:(?:your|the)\s+)?(?:weekly|7[- ]day|(?:last|past)\s+7\s+days)\s+(?:video\s+)?(?:limit|quota)\b"
+        rf"|\b(?:chạm|đạt|hết|vượt|đầy|(?:(?:đang|vẫn(?:\s+đang)?|tạm|bị)\s+)?chặn(?:\s+(?:theo|bởi|do|vì))?|bị)\s+(?:(?:đến|mức|ngưỡng)\s+)?(?:giới\s+hạn|hạn\s+mức)\s+(?:(?:tạo|sinh|dựng)\s+)?video\s+{_VI_WEEKLY_WINDOW}\b"
+        rf"|\b{_VI_VIDEO_SUBJ}\s+{_VI_WEEKLY_WINDOW}\b"
+        rf"|\b(?:giới\s+hạn|hạn\s+mức)\s+(?:(?:tạo|sinh|dựng)\s+)?video\s+{_VI_WEEKLY_WINDOW}\s+(?:(?:vẫn\s+)?(?:đã|đang|còn|vẫn)\s+(?:hết|đạt|chạm|đầy|bị\s+chặn)|(?:vẫn\s+)?chưa\s+(?:được\s+)?mở(?:\s+lại)?)\b"
         r"|(?:每周|每週|本周|本週|(?:过去|最近|近)\s*7\s*天|7\s*天|七天)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限|配额){1,2}[^。！？!?\n]{0,16}(?:已达|已用完|耗尽|达到上限|用完|已满|受限|拦截|限制|阻止|挡住|卡住)"
         r"|被\s*(?:过去|最近|近)?\s*(?:每周|每週|本周|本週|7\s*天|七天)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限|配额){1,2}[^。！？!?\n]{0,12}(?:拦截|限制|阻止|挡住|卡住|拒绝)"
-        r"|(?:已达|达到|触达|超出)[^。！？!?\n]{0,12}(?:每周|每週|本周|本週|(?:过去|最近|近)\s*7\s*天|7\s*天|七天)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限|配额)"
-        r"|(?:视频|影片)(?:生成)?(?:次数|额度|限额|配额)\s*(?:已达|达到|触达|超出|已到)\s*(?:过去|最近|近)?\s*(?:7\s*天|七天|每周|每週|本周|本週)(?:的)?(?:(?:视频|影片)(?:生成)?)?(?:上限|限额|额度|次数)"
+        r"|(?:已达|达到|触达|超出|仍是|还是|依然是|仍处于|处于|卡在)[^。！？!?\n]{0,12}(?:每周|每週|本周|本週|(?:过去|最近|近)\s*7\s*天|7\s*天|七天)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限|配额)+"
+        r"|(?:视频|影片)(?:生成)?(?:系统|服务|功能)?(?:次数|额度|限额|配额)?\s*(?:已达|达到|触达|超出|已到|已用完|耗尽)\s*(?:过去|最近|近)?\s*(?:7\s*天|七天|每周|每週|本周|本週)(?:的)?(?:(?:视频|影片)(?:生成)?)?(?:上限|限额|额度|次数)"
         r")",
         re.I,
     )
 
     _DAILY_VIDEO_LIMIT_RE = re.compile(
         r"(?:"
-        r"\b(?:hết|đạt|chạm|vượt|bị\s+chặn\s+bởi)\s+(?:(?:đến|mức|ngưỡng)\s+)?(?:giới\s+hạn|hạn\s+mức)\s+(?:tạo|sinh)?\s*video\s+(?:trong\s+)?(?:24\s*giờ|24h|hằng\s+ngày|hàng\s+ngày|mỗi\s+ngày|ngày)\b"
-        r"|\b(?:giới\s+hạn|hạn\s+mức)\s+(?:tạo|sinh)?\s*video\s+(?:trong\s+)?(?:24\s*giờ|24h|hằng\s+ngày|hàng\s+ngày)\s+(?:vẫn\s+chưa\s+mở\s+lại|chưa\s+mở\s+lại|đã\s+hết|đã\s+đạt)\b"
+        rf"\b(?:hết|đạt|chạm|vượt|đầy|(?:(?:đang|vẫn(?:\s+đang)?|tạm|bị)\s+)?chặn(?:\s+(?:theo|bởi|do|vì))?)\s+(?:(?:đến|mức|ngưỡng)\s+)?(?:giới\s+hạn|hạn\s+mức)\s+(?:(?:tạo|sinh|dựng)\s+)?video\s+{_VI_DAILY_WINDOW}\b"
+        rf"|\b{_VI_VIDEO_SUBJ}\s+{_VI_DAILY_WINDOW}\b"
+        rf"|\b(?:giới\s+hạn|hạn\s+mức)\s+(?:(?:tạo|sinh|dựng)\s+)?video\s+{_VI_DAILY_WINDOW}\s+(?:(?:vẫn\s+)?chưa\s+(?:được\s+)?mở(?:\s+lại)?|(?:vẫn\s+)?(?:đã|đang|còn)\s+(?:hết|đạt|chạm|đầy|bị\s+chặn))\b"
         r"|\bdaily\s+(?:video\s+(?:generation\s+)?|budget\s+)?(?:limit|quota)\s+(?:has\s+been\s+|is\s+)?(?:reached|exhausted|exceeded)\b"
-        r"|\b(?:reached|hit|exceeded)\s+(?:(?:your|the)\s+)?(?:daily|rolling\s+24[- ]?h(?:our)?|24[- ]?h(?:our)?)\s+(?:video\s+(?:generation\s+)?|budget\s+)?(?:limit|quota)\b"
+        r"|\b(?:reached|hit|exceeded)\s+(?:(?:your|the|its)\s+)?(?:daily|rolling\s+24[- ]?h(?:our)?|24[- ]?h(?:our)?)\s+(?:video\s+(?:generation\s+)?|budget\s+)?(?:limit|quota)\b"
         r"|\bvideo\s+generation\s+(?:failed\s+due\s+to|blocked\s+by)\s+(?:the\s+)?(?:daily|24[- ]?h(?:our)?)\s+(?:budget\s+|video\s+)?(?:limit|quota)\b"
         r"|\b(?:rolling\s+)?24[- ]?h(?:our)?\s+video\s+(?:generation\s+)?(?:limit|quota)\s+(?:has\s+been\s+|is\s+)?(?:reached|exhausted|exceeded)\b"
         r"|\bblocked\s+video\s+generation\s+pending\s+24[- ]?hour\s+limit\s+reset\b"
         r"|(?:滚动\s*24\s*小时|每日|每天|今日|今天|24\s*小时)(?:的)?(?:视频|影片)?(?:生成)?(?:次数|额度|限额|上限|配额)[^。！？!?\n]{0,18}(?:已达|已用完|耗尽|达到上限|用完|已满|不足)"
+        r"|(?:仍是|还是|依然是|仍处于|处于)[^。！？!?\n]{0,12}(?:滚动\s*24\s*小时|每日|每天|今日|今天|24\s*小时)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限|配额)+"
+        r")",
+        re.I,
+    )
+
+    _HOURLY_VIDEO_LIMIT_RE = re.compile(
+        r"(?:"
+        rf"\b(?:hết|đạt|chạm|vượt|đầy|(?:(?:đang|vẫn(?:\s+đang)?|tạm|bị)\s+)?chặn(?:\s+(?:theo|bởi|do|vì))?)\s+(?:(?:đến|mức|ngưỡng)\s+)?(?:giới\s+hạn|hạn\s+mức)\s+(?:(?:tạo|sinh|dựng)\s+)?video\s+{_VI_HOURLY_WINDOW}\b"
+        rf"|\b{_VI_VIDEO_SUBJ}\s+{_VI_HOURLY_WINDOW}\b"
+        rf"|\b(?:giới\s+hạn|hạn\s+mức)\s+(?:(?:tạo|sinh|dựng)\s+)?video\s+{_VI_HOURLY_WINDOW}\s+(?:(?:vẫn\s+)?chưa\s+(?:được\s+)?mở(?:\s+lại)?|(?:vẫn\s+)?(?:đã|đang|còn)\s+(?:hết|đạt|chạm|đầy|bị\s+chặn))\b"
+        r"|(?:you['’ʼ]?ve|you\s+have)\s+reached\s+your\s+hourly\s+video\s+(?:generation\s+)?limit\b"
+        r"|\b(?:reached|hit|exceeded)\s+(?:(?:your|the|its)\s+)?(?:hourly|rolling\s+1[- ]?h(?:our)?|1[- ]?h(?:our)?|60[- ]?minute)\s+video\s+(?:generation\s+)?(?:limit|quota)\b"
+        r"|\b(?:hourly|1[- ]?h(?:our)?|60[- ]?minute)\s+video\s+(?:generation\s+)?(?:limit|quota)\s+(?:has\s+been\s+|is\s+)?(?:reached|exceeded|exhausted|used\s+up|full)\b"
+        r"|\b(?:(?:your|the|its)\s+)?(?:video\s+(?:generation\s+)?(?:system\s+)?)?(?:limit|quota)\s+for\s+the\s+(?:last|past)\s+(?:1\s+)?hour\s+(?:has\s+been\s+|is\s+)?(?:reached|exceeded|exhausted|used\s+up|full)\b"
+        r"|\bvideo\s+(?:generation\s+)?(?:system\s+)?(?:has\s+)?(?:reached|hit|exceeded)\s+(?:its|the|your)\s+(?:video\s+)?(?:limit|quota)\s+(?:for|in)\s+the\s+(?:last|past)\s+(?:1\s+)?hour\b"
+        r"|(?:每小时|每小時|(?:过去|最近|近)\s*(?:1|一)\s*(?:个)?小时|1\s*小时|一小时|60\s*分钟)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限|配额){1,2}[^。！？!?\n]{0,16}(?:已达|已用完|耗尽|达到上限|用完|已满|受限|拦截|限制|阻止)"
+        r"|(?:已达|达到|触达|超出|仍是|还是|依然是|仍处于|处于)[^。！？!?\n]{0,12}(?:每小时|每小時|(?:过去|最近|近)\s*(?:1|一)\s*(?:个)?小时|1\s*小时|一小时|60\s*分钟)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限|配额)+"
         r")",
         re.I,
     )
@@ -2127,14 +2191,14 @@ class MuseEngine:
     def scheduled_task_detected(cls, text: str) -> bool:
         clean = unicodedata.normalize("NFC", text or "")
         clean = re.sub(
-            r"(?:\bkhông\s+(?:tạo\s+lịch\s+|hẹn\s+(?:tự\s+)?chạy\s+lại)[^.!?\n]*"
-            r"|\bno\s+scheduled\s+task[^.!?\n]*|(?:未|没有|不再)创建定时任务[^。！？\n]*)",
+            r"(?:\bkhông\s+(?:tự(?:\s+động)?\s+)?(?:tạo\s+lịch\s+|hẹn(?:\s+tự(?:\s+động)?)?\s+(?:chạy|tạo|thử)\s+lại|tạo\s+scheduled\s+task)[^.!?\n]*"
+            r"|\bno\s+scheduled\s+task[^.!?\n]*|(?:未|没有|不再)(?:自动)?创建定时任务[^。！？\n]*)",
             "", clean, flags=re.I)
         return bool(clean and cls._SCHEDULED_TASK_RE.search(clean))
 
     @classmethod
     def detect_video_limit_text(cls, text: str) -> tuple[str, str]:
-        clean = cls._clean_model_text(unicodedata.normalize("NFC", text or ""), limit=1200)
+        clean = cls._clean_model_text(unicodedata.normalize("NFC", text or ""), limit=4000)
         if not clean:
             return "", ""
         body = clean.removeprefix("模型未生成媒体，仅返回文本: ")
@@ -2143,6 +2207,8 @@ class MuseEngine:
             return "WEEKLY_VIDEO_LIMIT", body[:360]
         if cls._DAILY_VIDEO_LIMIT_RE.search(probe):
             return "LIMIT_REACHED", body[:360]
+        if cls._HOURLY_VIDEO_LIMIT_RE.search(probe):
+            return "HOURLY_VIDEO_LIMIT", body[:360]
         # Scheduled task card expressly waiting for video limit to reopen (when 24h vs 7d wasn't repeated in card title)
         if cls.scheduled_task_detected(probe) and re.search(
             r"(?:khi\s+(?:hết\s+)?(?:giới\s+hạn|hạn\s+mức)\s+(?:tạo\s+)?video\s*(?:mở\s+lại)?|when\s+(?:the\s+)?video\s+(?:generation\s+)?limit\s+resets?)",

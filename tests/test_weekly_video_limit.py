@@ -126,7 +126,7 @@ def test_wait_attachment_fast_fails_on_weekly_limit_reply_and_system_banner():
 def test_store_video_limit_persists_across_reload_without_disabling_account_or_images():
     aid = app.store.add_account({"hatch_sess": "s-wk"}, label="wk-acc", cookies_exp={})["id"]
     try:
-        until = int(time.time()) + 6 * 3600
+        until = int(time.time()) + 7 * 24 * 3600
         app.store.record_video_limit(aid, "WEEKLY_VIDEO_LIMIT", until, reset_known=False, scheduled_task=True)
 
         # Reload a fresh Store from disk to prove persistence across restart

@@ -1907,15 +1907,18 @@ async function rotateKey(){
 function videoLimitTag(a){
   if (!a || !a.video_limit_kind || !a.video_limit_until) return '';
   const weekly = a.video_limit_kind === 'WEEKLY_VIDEO_LIMIT';
+  const hourly = a.video_limit_kind === 'HOURLY_VIDEO_LIMIT';
   const lbl = LANG === 'en'
-    ? (weekly ? 'WkVidLim' : '24hVidLim')
-    : (weekly ? '视频周限' : '视频24h限');
-  const mode = a.video_limit_reset_known
-    ? (LANG === 'en' ? 'Resets: ' : '恢复时间：')
-    : (LANG === 'en' ? 'Next check: ' : '下次探测：');
+    ? (weekly ? '7dVidLim' : (hourly ? '1hVidLim' : '24hVidLim'))
+    : (weekly ? '视频7天限' : (hourly ? '视频1h限' : '视频24h限'));
+  const mode = LANG === 'en' ? 'Reopens: ' : '恢复时间：';
   let tip = (LANG === 'en'
-    ? (weekly ? 'Weekly video generation limit reached (image/chat still available).\n' : '24h video generation limit reached (image/chat still available).\n')
-    : (weekly ? '已触达每周视频生成上限（生图/对话仍可用）。\n' : '已触达 24 小时视频生成上限（生图/对话仍可用）。\n'))
+    ? (weekly
+        ? '7-day weekly video limit reached (168h video cooldown; image/chat still available).\n'
+        : (hourly ? 'Hourly video generation limit reached (image/chat still available).\n' : '24h video generation limit reached (image/chat still available).\n'))
+    : (weekly
+        ? '已触达 7 天视频生成上限（视频隔离 168 小时，生图/对话仍可用）。\n'
+        : (hourly ? '已触达 1 小时视频生成上限（生图/对话仍可用）。\n' : '已触达 24 小时视频生成上限（生图/对话仍可用）。\n')))
     + mode + fmtTime(a.video_limit_until);
   if (a.video_scheduled_task) {
     tip += LANG === 'en'
